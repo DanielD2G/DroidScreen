@@ -52,7 +52,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // nativeGetStats() indices — must match native_bridge.cpp
         private const val STAT_JITTER_US = 4
         private const val STAT_SKIPPED = 6
-        private const val STAT_COMP_RENDER_P50_US = 7
+        private const val STAT_CAP_RENDER_P50_US = 7
         private const val STAT_RECV_RENDER_P50_US = 10
         private const val STAT_CLOCK_UNCERTAINTY_US = 11
         private const val STAT_RTT_US = 12
@@ -277,11 +277,31 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * Run the panel at its highest refresh rate while streaming. A decoded
+     * frame waits for the next VSync before it is shown: at 60 Hz that is
+     * 8.3 ms on average, at 120 Hz 4.2 ms. The stream fps is unchanged; each
+     * frame is just shown sooner. The window mode is the strong vote; the
+     * surface vote keeps SurfaceFlinger from picking a lower multiple.
+     */
     private fun requestSurfaceFrameRate(surface: Surface) {
-        if (surface.isValid) {
-            surface.setFrameRate(120.0f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-            android.util.Log.i(TAG, "Requested Surface frame rate: 120Hz fixed source")
+        val display = window.decorView.display ?: return
+        val current = display.mode
+        val best = display.supportedModes
+            .filter { it.physicalWidth == current.physicalWidth &&
+                      it.physicalHeight == current.physicalHeight }
+            .maxByOrNull { it.refreshRate } ?: return
+        if (window.attributes.preferredDisplayModeId != best.modeId) {
+            window.attributes = window.attributes.also {
+                it.preferredDisplayModeId = best.modeId
+            }
         }
+        if (surface.isValid) {
+            surface.setFrameRate(best.refreshRate,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ALWAYS)
+        }
+        android.util.Log.i(TAG, "Requested display mode ${best.modeId} at ${best.refreshRate} Hz")
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -515,14 +535,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val jitterUs = stats[STAT_JITTER_US]
             val jitterMs = jitterUs / 1000.0
             // p50 of the last ~2 s of rendered frames (real render time).
-            val compRenderMs = stats[STAT_COMP_RENDER_P50_US] / 1000.0
+            val capRenderMs = stats[STAT_CAP_RENDER_P50_US] / 1000.0
             val recvRenderMs = stats[STAT_RECV_RENDER_P50_US] / 1000.0
             val rttMs = stats[STAT_RTT_US] / 1000.0
             val clockUncMs = stats[STAT_CLOCK_UNCERTAINTY_US] / 1000.0
-            statsPacing.text = if (compRenderMs > 0.0) {
+            statsPacing.text = if (capRenderMs > 0.0) {
                 String.format(
                     "Latency p50: %.1fms screen→tablet (±%.1f) · and %.1f · rtt %.1f",
-                    compRenderMs, clockUncMs, recvRenderMs, rttMs
+                    capRenderMs, clockUncMs, recvRenderMs, rttMs
                 )
             } else {
                 String.format(
@@ -557,7 +577,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val elapsed = (now - chipTime) / 1_000_000_000.0
         if (chipTime != 0L && elapsed > 0.1) {
             val fps = (stats[1] - chipFrames) / elapsed
-            val latencyMs = stats[STAT_COMP_RENDER_P50_US] / 1000.0
+            val latencyMs = stats[STAT_CAP_RENDER_P50_US] / 1000.0
             val latency = if (latencyMs > 0.0) String.format("%.0f", latencyMs) else "--"
             deckOverlay?.setStats(String.format("%s ms · %.0f fps ·", latency, fps), streamOverWifi)
         } else {

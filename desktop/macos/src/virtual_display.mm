@@ -147,10 +147,15 @@ bool VirtualDisplay::create(uint32_t width, uint32_t height,
     //
     NSMutableArray *modes = [NSMutableArray array];
 
+    // Refresh the virtual display at >= 120 Hz even for a 60 fps stream: a
+    // change is composited and captured sooner (measured: cursor move ->
+    // tablet frame -5 ms mean, -10 ms p75). The encoded fps is unchanged.
+    const double refresh_hz = fps > 120 ? (double)fps : 120.0;
+
     // Primary mode at the requested logical resolution.
     [modes addObject:[[modeClass alloc] initWithWidth:width
                                                height:height
-                                          refreshRate:(double)fps]];
+                                          refreshRate:refresh_hz]];
 
     if (hidpi) {
         // Common 16:10 scaled resolutions for HiDPI.
@@ -170,7 +175,7 @@ bool VirtualDisplay::create(uint32_t width, uint32_t height,
             if (s.w * 2 <= framebuffer_w && s.h * 2 <= framebuffer_h) {
                 [modes addObject:[[modeClass alloc] initWithWidth:s.w
                                                            height:s.h
-                                                      refreshRate:(double)fps]];
+                                                      refreshRate:refresh_hz]];
             }
         }
     }

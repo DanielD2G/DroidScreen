@@ -155,7 +155,7 @@ static std::atomic<int64_t>  g_stats_desktop_capture_to_send_us{0};
 static std::atomic<int64_t>  g_stats_video_rtt_us{0};
 static std::atomic<uint32_t> g_stats_clock_uncertainty_us{0};
 /* p50 of the last ~2 s window (0 = no samples), for the stats UI. */
-static std::atomic<int64_t>  g_stats_comp_render_p50_us{0};
+static std::atomic<int64_t>  g_stats_cap_render_p50_us{0};
 static std::atomic<int64_t>  g_stats_send_render_p50_us{0};
 static std::atomic<int64_t>  g_stats_recv_render_p50_us{0};
 
@@ -172,6 +172,8 @@ typedef struct {
     uint8_t state;
     int64_t pts_us;
     int64_t stamp_us;   /* feed time (FED) or release time (RELEASED) */
+    int64_t fed_us;     /* when it was queued into MediaCodec */
+    int64_t released_us;/* when the output buffer was released for render */
     AndroidFrameTelemetry meta;
 } PendingFrameTelemetry;
 
@@ -186,9 +188,12 @@ static std::atomic<uint32_t> g_decoder_inflight{0};  /* FED entries */
 /* ---- Per-frame latency samples for the current log window (all frames,
  * no smoothing). Filled by the render callback, swapped out by the logger. */
 typedef struct {
-    std::vector<int32_t> comp_render_us;   /* desktop compositor -> Android render */
+    std::vector<int32_t> cap_render_us;   /* desktop capture    -> Android render */
     std::vector<int32_t> send_render_us;   /* desktop send start -> Android render */
     std::vector<int32_t> recv_render_us;   /* Android receive   -> Android render */
+    std::vector<int32_t> recv_feed_us;     /* receive -> queued into MediaCodec */
+    std::vector<int32_t> feed_out_us;      /* queued -> output released (decode) */
+    std::vector<int32_t> out_render_us;    /* output released -> render timestamp */
 } LatencyWindow;
 static LatencyWindow g_lat_window;
 static std::mutex    g_lat_mutex;
@@ -1178,7 +1183,7 @@ static void* recv_thread_func(void* /*arg*/) {
         clear_pending_telemetry();
         {
             std::lock_guard<std::mutex> lock(g_lat_mutex);
-            g_lat_window.comp_render_us.clear();
+            g_lat_window.cap_render_us.clear();
             g_lat_window.send_render_us.clear();
             g_lat_window.recv_render_us.clear();
         }
@@ -1196,7 +1201,7 @@ static void* recv_thread_func(void* /*arg*/) {
         g_stats_desktop_capture_to_send_us.store(0, std::memory_order_relaxed);
         g_stats_video_rtt_us.store(0, std::memory_order_relaxed);
         g_stats_clock_uncertainty_us.store(0, std::memory_order_relaxed);
-        g_stats_comp_render_p50_us.store(0, std::memory_order_relaxed);
+        g_stats_cap_render_p50_us.store(0, std::memory_order_relaxed);
         g_stats_send_render_p50_us.store(0, std::memory_order_relaxed);
         g_stats_recv_render_p50_us.store(0, std::memory_order_relaxed);
         g_recv_rate_Bps.store(0, std::memory_order_relaxed);
@@ -1255,6 +1260,8 @@ static void store_pending_telemetry(int64_t pts_us,
     slot->state = PT_FED;
     slot->pts_us = pts_us;
     slot->stamp_us = now;
+    slot->fed_us = now;
+    slot->released_us = 0;
     slot->meta = *meta;
     g_decoder_inflight.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1311,6 +1318,7 @@ static void decoder_released_cb(void* /*userdata*/, int64_t pts_us, bool rendere
         g_decoder_inflight.fetch_sub(1, std::memory_order_relaxed);
         e->state = PT_RELEASED;
         e->stamp_us = now_us();
+        e->released_us = e->stamp_us;
     }
 }
 
@@ -1327,11 +1335,14 @@ static void decoder_frame_rendered_cb(void* /*userdata*/, int64_t pts_us,
     g_stats_render_callbacks.fetch_add(1, std::memory_order_relaxed);
 
     AndroidFrameTelemetry meta;
+    int64_t fed_us = 0, released_us = 0;
     {
         std::lock_guard<std::mutex> lock(g_pending_telemetry_mutex);
         PendingFrameTelemetry* e = find_pending_locked(pts_us);
         if (!e) return;
         meta = e->meta;
+        fed_us = e->fed_us;
+        released_us = e->released_us;
         pending_free_locked(e);
     }
     if (meta.telemetry.flags & DS_VIDEO_TELEMETRY_FLAG_IDLE) return;
@@ -1340,10 +1351,10 @@ static void decoder_frame_rendered_cb(void* /*userdata*/, int64_t pts_us,
     const ds_video_telemetry_t& t = meta.telemetry;
     const bool clock_ok = t.clock_uncertainty_us > 0;
     const int64_t recv_render = render_us - meta.recv_us;
-    int64_t comp_render = -1;
+    int64_t cap_render = -1;
     int64_t send_render = -1;
     if (clock_ok && t.display_time_us != 0) {
-        comp_render = render_us - (t.display_time_us + t.clock_offset_us);
+        cap_render = render_us - (t.display_time_us + t.clock_offset_us);
     }
     if (clock_ok && t.desktop_send_us != 0) {
         send_render = render_us - (t.desktop_send_us + t.clock_offset_us);
@@ -1352,8 +1363,13 @@ static void decoder_frame_rendered_cb(void* /*userdata*/, int64_t pts_us,
     {
         std::lock_guard<std::mutex> lock(g_lat_mutex);
         g_lat_window.recv_render_us.push_back((int32_t)clamp_sample(recv_render));
-        if (comp_render != -1) {
-            g_lat_window.comp_render_us.push_back((int32_t)clamp_sample(comp_render));
+        if (fed_us > 0 && released_us > 0) {
+            g_lat_window.recv_feed_us.push_back((int32_t)clamp_sample(fed_us - meta.recv_us));
+            g_lat_window.feed_out_us.push_back((int32_t)clamp_sample(released_us - fed_us));
+            g_lat_window.out_render_us.push_back((int32_t)clamp_sample(render_us - released_us));
+        }
+        if (cap_render != -1) {
+            g_lat_window.cap_render_us.push_back((int32_t)clamp_sample(cap_render));
         }
         if (send_render != -1) {
             g_lat_window.send_render_us.push_back((int32_t)clamp_sample(send_render));
@@ -1365,11 +1381,14 @@ static void decoder_frame_rendered_cb(void* /*userdata*/, int64_t pts_us,
     static std::atomic<int64_t> last_real_render_us{0};
     int64_t last = last_real_render_us.exchange(render_us, std::memory_order_relaxed);
     if (last > 0 && render_us - last > 500000) {
-        LOGI("wake: gap=%lldms comp_render=%.1fms send_render=%.1fms recv_render=%.1fms",
+        /* render_desk_us: the render time on the desktop clock, so a test can
+         * subtract the moment it caused the change (e.g. a cursor move). */
+        LOGI("wake: gap=%lldms cap_render=%.1fms send_render=%.1fms recv_render=%.1fms render_desk_us=%lld",
              (long long)((render_us - last) / 1000),
-             comp_render != -1 ? comp_render / 1000.0 : -1.0,
+             cap_render != -1 ? cap_render / 1000.0 : -1.0,
              send_render != -1 ? send_render / 1000.0 : -1.0,
-             recv_render / 1000.0);
+             recv_render / 1000.0,
+             (long long)(clock_ok ? render_us - t.clock_offset_us : -1));
     }
 }
 
@@ -1664,14 +1683,17 @@ static void* decode_thread_func(void* /*arg*/) {
                 std::lock_guard<std::mutex> lock(g_lat_mutex);
                 std::swap(w, g_lat_window);
                 /* Keep the capacity: no reallocations in the render callback. */
-                g_lat_window.comp_render_us.reserve(w.comp_render_us.capacity());
+                g_lat_window.cap_render_us.reserve(w.cap_render_us.capacity());
                 g_lat_window.send_render_us.reserve(w.send_render_us.capacity());
                 g_lat_window.recv_render_us.reserve(w.recv_render_us.capacity());
             }
-            LatencySummary comp = summarize(w.comp_render_us);
+            LatencySummary cap = summarize(w.cap_render_us);
             LatencySummary send = summarize(w.send_render_us);
             LatencySummary recv = summarize(w.recv_render_us);
-            g_stats_comp_render_p50_us.store((int64_t)(comp.p50_ms * 1000), std::memory_order_relaxed);
+            LatencySummary rfeed = summarize(w.recv_feed_us);
+            LatencySummary fout = summarize(w.feed_out_us);
+            LatencySummary orend = summarize(w.out_render_us);
+            g_stats_cap_render_p50_us.store((int64_t)(cap.p50_ms * 1000), std::memory_order_relaxed);
             g_stats_send_render_p50_us.store((int64_t)(send.p50_ms * 1000), std::memory_order_relaxed);
             g_stats_recv_render_p50_us.store((int64_t)(recv.p50_ms * 1000), std::memory_order_relaxed);
 
@@ -1687,9 +1709,10 @@ static void* decode_thread_func(void* /*arg*/) {
             LOGI("decode[%s]: fed=%llu rendered=%llu err=%llu | "
                  "%.1f fed/s %.1f render/s idle=%llu skip=%llu | "
                  "ring=%zu bytes %u frames %.0fms dec=%u | "
-                 "comp_render n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
+                 "cap_render n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
                  "send_render n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
                  "recv_render n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
+                 "split recv_feed=%.1f/%.1f feed_out=%.1f/%.1f out_render=%.1f/%.1f | "
                  "clock_unc=%.2fms rtt=%.1fms capsend=%.1fms | cb=%llu expired=%llu",
                  is_async ? "async" : "sync",
                  (unsigned long long)total_fed, (unsigned long long)total_rendered,
@@ -1701,9 +1724,11 @@ static void* decode_thread_func(void* /*arg*/) {
                  ring_used, g_ring_frames.load(std::memory_order_relaxed),
                  rate > 0 ? ring_used * 1000.0 / rate : 0.0,
                  g_decoder_inflight.load(std::memory_order_relaxed),
-                 comp.n, comp.p50_ms, comp.p95_ms, comp.p99_ms, comp.max_ms,
+                 cap.n, cap.p50_ms, cap.p95_ms, cap.p99_ms, cap.max_ms,
                  send.n, send.p50_ms, send.p95_ms, send.p99_ms, send.max_ms,
                  recv.n, recv.p50_ms, recv.p95_ms, recv.p99_ms, recv.max_ms,
+                 rfeed.p50_ms, rfeed.p95_ms, fout.p50_ms, fout.p95_ms,
+                 orend.p50_ms, orend.p95_ms,
                  g_stats_clock_uncertainty_us.load(std::memory_order_relaxed) / 1000.0,
                  g_stats_video_rtt_us.load(std::memory_order_relaxed) / 1000.0,
                  g_stats_desktop_capture_to_send_us.load(std::memory_order_relaxed) / 1000.0,
@@ -1982,7 +2007,7 @@ Java_com_droidscreen_app_MainActivity_nativeSendMouse(
  * Stats for the UI (index -> meaning, must match MainActivity):
  *   0 bytes received        1 frames rendered (releases)   2 frames fed
  *   3 feed errors           4 arrival jitter us (smoothed)  5 frame interval us
- *   6 frames skipped        7 compositor->render p50 us     8 desktop send->render p50 us
+ *   6 frames skipped        7 capture->render p50 us     8 desktop send->render p50 us
  *   9 desktop capture->send us (last frame)                10 Android recv->render p50 us
  *  11 clock offset uncertainty us                          12 RTT us (last frame)
  *  13 idle frames
@@ -1999,7 +2024,7 @@ Java_com_droidscreen_app_MainActivity_nativeGetStats(
     stats[4] = static_cast<jlong>(g_stats_frame_jitter_us.load(std::memory_order_relaxed));
     stats[5] = static_cast<jlong>(g_stream_frame_interval_us.load(std::memory_order_relaxed));
     stats[6] = static_cast<jlong>(g_stats_frames_skipped.load(std::memory_order_relaxed));
-    stats[7] = static_cast<jlong>(g_stats_comp_render_p50_us.load(std::memory_order_relaxed));
+    stats[7] = static_cast<jlong>(g_stats_cap_render_p50_us.load(std::memory_order_relaxed));
     stats[8] = static_cast<jlong>(g_stats_send_render_p50_us.load(std::memory_order_relaxed));
     stats[9] = static_cast<jlong>(g_stats_desktop_capture_to_send_us.load(std::memory_order_relaxed));
     stats[10] = static_cast<jlong>(g_stats_recv_render_p50_us.load(std::memory_order_relaxed));

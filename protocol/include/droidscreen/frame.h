@@ -56,9 +56,9 @@ typedef struct {
     uint32_t flags;
     /* Clock-offset uncertainty (best ping RTT / 2); 0 = no offset estimate. */
     uint32_t clock_uncertainty_us;
-    /* Desktop steady clock (us) when the compositor showed this frame
-     * (SCK DisplayTime / WGC SystemRelativeTime); 0 = unknown. Telemetry only,
-     * never the encoder PTS. */
+    /* Desktop steady clock (us) when the frame was captured (macOS: arrival
+     * of the SCK sample; Windows: WGC SystemRelativeTime); 0 = unknown.
+     * Telemetry anchor for capture -> render latency. */
     int64_t display_time_us;
     /* Desktop steady clock (us) when the send thread started writing it. */
     int64_t desktop_send_us;

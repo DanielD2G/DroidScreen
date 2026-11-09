@@ -528,6 +528,25 @@ void Pipeline::encode_loop() {
   last_frame.native_handle = nullptr;
   last_frame.release_fn = nullptr;
 
+  // Capture runs faster than the stream (>= 120 Hz, fresher frames), so the
+  // encoder is paced to target_fps on a fixed schedule: on average no more
+  // than target_fps frames per second, so the bits per frame -- and the
+  // quality -- stay what the stream fps and bitrate give. A change after a
+  // still period is encoded at once (the schedule restarts from it).
+  const int64_t encode_interval_us = idle_interval_us_for_fps(target_fps_);
+  // Capture tick at the >= 120 Hz capture rate, and how early a capture may
+  // land and still count as "at" its slot.
+  constexpr int64_t kCaptureTickUs = 8333;
+  constexpr int64_t kSlotJitterUs = 1500;
+  int64_t next_encode_us = 0;
+  auto schedule_next_encode = [&](int64_t t_start) {
+    // Behind by more than a slot (a still period): restart the schedule.
+    // Otherwise keep the cadence, even if this frame went out a bit late.
+    next_encode_us = t_start - next_encode_us > encode_interval_us
+                         ? t_start + encode_interval_us
+                         : next_encode_us + encode_interval_us;
+  };
+
   while (running_.load()) {
     CapturedFrame frame;
     bool got_new_frame = false;
@@ -536,18 +555,39 @@ void Pipeline::encode_loop() {
 
     {
       std::unique_lock<std::mutex> lock(capture_mutex_);
-      const auto idle_interval = std::chrono::microseconds(max_idle_interval_us_);
-      const bool woke = capture_cv_.wait_for(lock, idle_interval, [this] {
-        return !running_.load() ||
-               (!capture_queue_.empty() &&
-                encodes_in_flight_ < kMaxEncodesInFlight);
-      });
+      const int64_t idle_deadline_us = now_us() + max_idle_interval_us_;
+      // A frame that arrived before its slot is not encoded when the slot
+      // opens: the next capture (one tick later) is due right then and is
+      // fresher. It is only encoded if that capture never comes (the screen
+      // stopped changing), one tick after the slot, so the last change is
+      // never lost. Arrival and now_us() share the steady clock.
+      auto ready = [&] {
+        if (capture_queue_.empty() ||
+            encodes_in_flight_ >= kMaxEncodesInFlight)
+          return false;
+        const int64_t now = now_us();
+        return capture_queue_.back().timestamp_us >= next_encode_us - kSlotJitterUs ||
+               now >= next_encode_us + kCaptureTickUs;
+      };
+      while (running_.load() && !ready()) {
+        const int64_t now = now_us();
+        if (now >= idle_deadline_us)
+          break;
+        // A frame is waiting with a free permit: wake for its fallback.
+        // Otherwise wait for a capture or a released permit (both notify).
+        int64_t until = idle_deadline_us;
+        if (!capture_queue_.empty() &&
+            encodes_in_flight_ < kMaxEncodesInFlight)
+          until = (std::min)(until, next_encode_us + kCaptureTickUs);
+        capture_cv_.wait_for(lock, std::chrono::microseconds(until - now));
+      }
+      const bool woke = ready();
 
       if (!running_.load())
         break;
 
       const bool permit_free = encodes_in_flight_ < kMaxEncodesInFlight;
-      if (!capture_queue_.empty() && permit_free) {
+      if (woke) {
         got_new_frame = true;
         frame = capture_queue_.back();
         capture_queue_.pop_back();
@@ -558,7 +598,7 @@ void Pipeline::encode_loop() {
           frames_dropped_.fetch_add(1);
         }
         permit = acquire_encode_permit_locked();
-      } else if (!woke && capture_queue_.empty() && permit_free &&
+      } else if (capture_queue_.empty() && permit_free &&
                  last_frame.native_handle) {
         do_idle = true;
         permit = acquire_encode_permit_locked();
@@ -578,6 +618,7 @@ void Pipeline::encode_loop() {
 
     if (got_new_frame) {
       const int64_t t_enc_start = now_us();
+      schedule_next_encode(t_enc_start);
       const int64_t pts = (std::max)(frame.timestamp_us, last_pts_us_ + 1);
       last_pts_us_ = pts;
       bool ok = encoder_->encode(
@@ -597,6 +638,8 @@ void Pipeline::encode_loop() {
       release_captured_frame(last_frame);
       last_frame = frame;
     } else if (do_idle) {
+      // Idle re-sends don't move the real-capture schedule: a change right
+      // after one must still go out at once.
       const int64_t t_enc_start = now_us();
       const int64_t pts = (std::max)(t_enc_start, last_pts_us_ + 1);
       last_pts_us_ = pts;

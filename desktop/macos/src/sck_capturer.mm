@@ -8,7 +8,6 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <dispatch/dispatch.h>
-#include <mach/mach_time.h>
 
 #include <algorithm>
 #include <chrono>
@@ -20,22 +19,6 @@ static int64_t steady_now_us() {
     auto tp = std::chrono::steady_clock::now();
     return std::chrono::duration_cast<std::chrono::microseconds>(
         tp.time_since_epoch()).count();
-}
-
-// Converts a mach_absolute_time value (SCK DisplayTime) to the steady clock
-// the pipeline uses, via the current offset between the two clocks.
-static int64_t mach_to_steady_us(uint64_t mach_time) {
-    static mach_timebase_info_data_t timebase = [] {
-        mach_timebase_info_data_t tb{};
-        mach_timebase_info(&tb);
-        return tb;
-    }();
-    const uint64_t now_mach = mach_absolute_time();
-    const int64_t now_steady = steady_now_us();
-    const int64_t delta_ticks = (int64_t)(now_mach - mach_time);
-    const int64_t delta_us =
-        delta_ticks * (int64_t)timebase.numer / (int64_t)timebase.denom / 1000;
-    return now_steady - delta_us;
 }
 
 // The per-frame motion score only feeds the [quality] diagnostic log, and it
@@ -139,7 +122,6 @@ static void release_cv_pixel_buffer(void* /*release_ctx*/, void* native_handle) 
     if (!_owner) return;
 
     const int64_t arrival_us = steady_now_us();
-    int64_t displayTimeUs = 0;
 
     // Check frame status -- skip idle frames.
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(
@@ -147,16 +129,7 @@ static void release_cv_pixel_buffer(void* /*release_ctx*/, void* native_handle) 
     if (attachments && CFArrayGetCount(attachments) > 0) {
         CFDictionaryRef dict =
             (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-        if (dict) {
-            CFNumberRef displayTimeRef = (CFNumberRef)CFDictionaryGetValue(
-                dict, (__bridge CFStringRef)SCStreamFrameInfoDisplayTime);
-            uint64_t displayMach = 0;
-            if (displayTimeRef &&
-                CFNumberGetValue(displayTimeRef, kCFNumberSInt64Type, &displayMach) &&
-                displayMach > 0) {
-                displayTimeUs = mach_to_steady_us(displayMach);
-            }
-        }
+
         CFTypeRef statusRef = nullptr;
         if (dict) {
             statusRef = CFDictionaryGetValue(
@@ -245,10 +218,12 @@ static void release_cv_pixel_buffer(void* /*release_ctx*/, void* native_handle) 
     frame.release_fn = release_cv_pixel_buffer;
     frame.width  = (uint32_t)CVPixelBufferGetWidth(pixelBuf);
     frame.height = (uint32_t)CVPixelBufferGetHeight(pixelBuf);
-    // Arrival time (taken before any per-frame work) is the PTS source;
-    // the compositor's DisplayTime goes to telemetry only.
+    // Arrival time (taken before any per-frame work) is both the PTS source
+    // and the telemetry anchor. SCK's DisplayTime is not usable as an anchor:
+    // on the virtual display it lands up to ~13 ms AFTER the frame reaches us
+    // (a presentation target, not when the compositor produced the frame).
     frame.timestamp_us = arrival_us;
-    frame.display_time_us = displayTimeUs;
+    frame.display_time_us = arrival_us;
     frame.is_idle = false;
     frame.motion_score = motionScore;
 
@@ -371,7 +346,10 @@ bool SCKCapturer::init_with_display_id(uint32_t cg_display_id,
     SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
     config.width  = width_;
     config.height = height_;
-    config.minimumFrameInterval = CMTimeMake(1, target_fps > 0 ? target_fps : 60);
+    // Capture at the virtual display's refresh (>= 120 Hz) even for a 60 fps
+    // stream: each delivered frame is fresher. The pipeline still encodes at
+    // most target_fps frames per second (always the newest capture).
+    config.minimumFrameInterval = CMTimeMake(1, std::max<uint32_t>(target_fps, 120));
     // The pipeline still keeps only the freshest frame. A deeper SCK queue gives
     // macOS enough recyclable buffers when VT and idle resend briefly retain one.
     config.queueDepth = 8;

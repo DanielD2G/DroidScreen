@@ -397,13 +397,9 @@ int decoder_configure(DecoderContext *ctx, int width, int height, int fps) {
         AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, height);
         if (fps > 0) {
             AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, fps);
-            if (ctx->window) {
-                int32_t fr_status = ANativeWindow_setFrameRate(
-                    ctx->window, (float)fps,
-                    ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
-                LOGI("decoder_configure: surface frame rate hint %d -> %d",
-                     fps, (int)fr_status);
-            }
+            /* No surface frame-rate vote here: MainActivity asks for the
+             * panel's highest refresh rate, and a vote at the stream fps
+             * would let SurfaceFlinger drop the panel to 60 Hz. */
         }
 
         if (attempt <= 2) {

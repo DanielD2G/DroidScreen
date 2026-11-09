@@ -16,6 +16,10 @@ var burst = 0
 while Date().timeIntervalSince(start) < total {
     Thread.sleep(forTimeInterval: every)
     burst += 1
+    // Desktop steady clock (CLOCK_UPTIME_RAW, same as the app's steady_clock)
+    // of the first move, so the test can measure move -> tablet render.
+    print("burst_move_us=\(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)")
+    fflush(stdout)
     // ~150 ms of motion: 10 steps across the middle of the display.
     for step in 0..<10 {
         let x = bounds.midX - 200 + CGFloat(step * 40 + (burst % 2) * 20)

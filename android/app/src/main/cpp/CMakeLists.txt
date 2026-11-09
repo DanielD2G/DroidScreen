@@ -33,6 +33,5 @@ target_link_libraries(droidscreen_native
     droidscreen_protocol
     mediandk
     android
-    nativewindow
     log
 )

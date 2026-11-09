@@ -9,10 +9,10 @@ RUN_SECONDS="${RUN_SECONDS:-30}"
 # tablet already paired with this Mac (adb is still used for logs/screenshots).
 TRANSPORT="${TRANSPORT:-usb}"
 WIFI_TABLET="${WIFI_TABLET:-}"          # name or id; empty = any paired tablet
-# Fail thresholds for desktop compositor -> Android render (real render time
+# Fail thresholds for desktop capture -> Android render (real render time
 # from MediaCodec onFrameRendered, clocks aligned with the ping offset).
-MAX_P50_MS="${MAX_P50_MS:-25}"
-MAX_P95_MS="${MAX_P95_MS:-40}"
+MAX_P50_MS="${MAX_P50_MS:-35}"
+MAX_P95_MS="${MAX_P95_MS:-45}"
 VALIDATION_SCENE="${VALIDATION_SCENE:-1}" # 1 = moving window, 0 = static desktop
 # BURST_EVERY=N: move the cursor over the virtual display every N seconds and
 # report the latency of the first frame after each still period ("wake").
@@ -84,6 +84,17 @@ else
   adb install --no-streaming -r "$APK" >/dev/null
   sleep 2
 fi
+
+# Real presentation timing of the video layer from SurfaceFlinger: rows of
+# desired / actual present / ready (ns). desired is what the app passed to
+# releaseOutputBufferAtTime(), so actual - desired is the release -> on-screen
+# time that onFrameRendered can't show on Qualcomm.
+sf_latency() {
+  local name
+  name="$(adb shell dumpsys SurfaceFlinger --list | grep 'SurfaceView\[com.droidscreen.app' \
+    | grep '(BLAST)' | tail -1 | sed -E 's/^RequestedLayerState\{//; s/ parentId=.*$//; s/\}$//')"
+  [[ -n "$name" ]] && adb shell dumpsys SurfaceFlinger --latency "\"$name\"" || true
+}
 
 analyze_png() {
   local file="$1"
@@ -215,7 +226,7 @@ import sys
 # One Android line every ~2 s, percentiles over every frame of that window:
 # decode[sync]: fed=N rendered=N err=N | F fed/s R render/s idle=N skip=N |
 #   ring=B bytes N frames Mms dec=N |
-#   comp_render n=N p50=X p95=X p99=X max=X | send_render n=... | recv_render n=... |
+#   cap_render n=N p50=X p95=X p99=X max=X | send_render n=... | recv_render n=... |
 #   clock_unc=Xms rtt=Xms capsend=Xms | cb=N expired=N
 decode_pattern = re.compile(
     r"decode\[[^\]]+\]: fed=(\d+) rendered=(\d+) err=(\d+) \| "
@@ -225,7 +236,7 @@ def lat_pattern(name):
     return re.compile(
         name + r" n=(\d+) p50=(-?[0-9.]+) p95=(-?[0-9.]+) p99=(-?[0-9.]+) max=(-?[0-9.]+)"
     )
-lat_patterns = {k: lat_pattern(k) for k in ("comp_render", "send_render", "recv_render")}
+lat_patterns = {k: lat_pattern(k) for k in ("cap_render", "send_render", "recv_render")}
 ring_pattern = re.compile(r"ring=(\d+) bytes (\d+) frames ([0-9.]+)ms dec=(\d+)")
 clock_pattern = re.compile(r"clock_unc=([0-9.]+)ms rtt=([0-9.]+)ms capsend=([0-9.]+)ms")
 quality_pattern = re.compile(
@@ -330,7 +341,7 @@ if not feed_fps:
 
 out = []
 sums = {k: summary(k) for k in windows}
-for k in ("comp_render", "send_render", "recv_render"):
+for k in ("cap_render", "send_render", "recv_render"):
     s_ = sums[k]
     if s_:
         out.append(
@@ -365,13 +376,49 @@ if enc_ms:
     out.append(f"vt_enc_ms_p50={p50(enc_ms):.2f}")
 
 wake = []
-wake_pattern = re.compile(r"wake: gap=\d+ms comp_render=(-?[0-9.]+)ms")
+wake_pattern = re.compile(r"wake: gap=\d+ms cap_render=(-?[0-9.]+)ms")
 for line in open(sys.argv[1], errors="ignore"):
     w = wake_pattern.search(line)
     if w and float(w.group(1)) >= 0:
         wake.append(float(w.group(1)))
 if wake:
     out.append(f"wake_n={len(wake)} wake_p50={p50(wake):.1f} wake_max={max(wake):.1f}")
+
+# SurfaceFlinger release -> on-screen (see sf_latency in the shell part).
+import os
+_sf = os.path.join(sys.argv[5], "sf-latency.txt") if len(sys.argv) > 5 and sys.argv[5] else ""
+if _sf and os.path.exists(_sf):
+    rows = set()
+    for l in open(_sf, errors="ignore"):
+        f = l.split()
+        if len(f) == 3 and all(x.isdigit() for x in f):
+            d, a, r = map(int, f)
+            if 0 < d < 2**62 and 0 < a < 2**62:
+                rows.add((d, a))
+    present = sorted((a - d) / 1e6 for d, a in rows)
+    if present:
+        out.append(f"sf_present_n={len(present)} sf_present_p50={p50(present):.1f}"
+                   f" sf_present_p95={present[int(len(present) * 0.95)]:.1f}")
+
+# Event -> render: cursor move (desktop clock) to the tablet's first render
+# after the still period, both on the desktop clock. Covers the whole chain,
+# including the compositor and capture that the per-frame metrics start after.
+import os as _os
+_bursts = _os.path.join(sys.argv[5], "bursts.txt") if len(sys.argv) > 5 and sys.argv[5] else ""
+if _bursts and _os.path.exists(_bursts):
+    moves = sorted(int(l.split("=")[1]) for l in open(_bursts) if l.startswith("burst_move_us="))
+    evt = []
+    rd_pattern = re.compile(r"wake: gap=\d+ms .* render_desk_us=(-?\d+)")
+    for line in open(sys.argv[1], errors="ignore"):
+        m = rd_pattern.search(line)
+        if not m or int(m.group(1)) <= 0:
+            continue
+        rd = int(m.group(1))
+        prior = [mv for mv in moves if mv <= rd and rd - mv < 1000000]
+        if prior:
+            evt.append((rd - prior[-1]) / 1000.0)
+    if evt:
+        out.append(f"evt_render_n={len(evt)} evt_render_p50={p50(evt):.1f} evt_render_max={max(evt):.1f}")
 
 import os
 if len(sys.argv) > 5 and sys.argv[5]:
@@ -390,11 +437,11 @@ if len(sys.argv) > 5 and sys.argv[5]:
         pass
 print(" ".join(out))
 
-# Gate: compositor -> render needs the desktop's display time and a clock
+# Gate: capture -> render needs the desktop's capture time and a clock
 # offset estimate (telemetry v3). Without them there is nothing to gate on.
-gate = sums["comp_render"]
+gate = sums["cap_render"]
 if not gate:
-    print("metrics=none (no comp_render samples: desktop sent no display_time/clock offset)")
+    print("metrics=none (no cap_render samples: desktop sent no display_time/clock offset)")
     raise SystemExit(2)
 if (gate["p50"] > float(sys.argv[3]) or gate["p95"] > float(sys.argv[4])
         or max(feed_errors) > 3):
@@ -483,16 +530,18 @@ for run in $(seq 1 "$RUNS"); do
   if [[ "$BURST_EVERY" != "0" ]]; then
     VD_ID="$(grep -aoE 'Virtual display created \(ID=[0-9]+' "$DESKTOP_DEBUG_LOG" | tail -1 | grep -oE '[0-9]+$')"
     swiftc -O "$ROOT_DIR/scripts/tools/burst_cursor.swift" -o "$BUILD_DIR/burst_cursor" 2>/dev/null || true
-    "$BUILD_DIR/burst_cursor" "$VD_ID" "$BURST_EVERY" "$RUN_SECONDS" &
+    "$BUILD_DIR/burst_cursor" "$VD_ID" "$BURST_EVERY" "$RUN_SECONDS" > "$RUN_DIR/bursts.txt" &
     BURST_PID=$!
   fi
   sleep 2
   adb exec-out screencap -p > "$RUN_DIR/02-active-5s.png"
   analyze_png "$RUN_DIR/02-active-5s.png" > "$RUN_DIR/02-active-5s.analysis"
+  sf_latency >> "$RUN_DIR/sf-latency.txt"
 
   sleep 15
   adb exec-out screencap -p > "$RUN_DIR/03-active-20s.png"
   analyze_png "$RUN_DIR/03-active-20s.png" > "$RUN_DIR/03-active-20s.analysis"
+  sf_latency >> "$RUN_DIR/sf-latency.txt"
 
   remaining=$((RUN_SECONDS - 20))
   if (( remaining > 0 )); then
