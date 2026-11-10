@@ -282,7 +282,8 @@ bool TCPClient::send_all(const void* data, size_t len) {
         ssize_t sent = ::send(fd_, ptr, remaining, MSG_NOSIGNAL);
 #endif
         if (sent <= 0) {
-            fprintf(stderr, "[tcp] send() failed\n");
+            fprintf(stderr, "[tcp] send() failed: %s\n",
+                    sent < 0 ? strerror(errno) : "sent 0 bytes");
             return false;
         }
         ptr += sent;
@@ -361,15 +362,17 @@ bool TCPClient::send_message(uint8_t type, uint8_t flags,
 
     while (written < total) {
         ssize_t n = ::writev(fd_, iov, iovcnt);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
                           errno == ETIMEDOUT)) {
                 fprintf(stderr,
                         "[tcp] writev() timed out after %zu/%zu bytes "
-                        "(peer not draining); dropping connection\n",
-                        written, total);
+                        "(peer not draining: %s); dropping connection\n",
+                        written, total, strerror(errno));
             } else {
-                fprintf(stderr, "[tcp] writev() failed\n");
+                fprintf(stderr, "[tcp] writev() failed: %s\n",
+                        n < 0 ? strerror(errno) : "wrote 0 bytes");
             }
             return false;
         }
