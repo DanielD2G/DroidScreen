@@ -1,6 +1,11 @@
 package com.droidscreen.app
 
 import android.app.Activity
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -52,10 +57,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // nativeGetStats() indices — must match native_bridge.cpp
         private const val STAT_JITTER_US = 4
         private const val STAT_SKIPPED = 6
-        private const val STAT_CAP_RENDER_P50_US = 7
-        private const val STAT_RECV_RENDER_P50_US = 10
+        private const val STAT_CAP_SUBMIT_P50_US = 7
+        private const val STAT_RECV_SUBMIT_P50_US = 10
         private const val STAT_CLOCK_UNCERTAINTY_US = 11
         private const val STAT_RTT_US = 12
+        private const val STAT_AWDL_PAUSED = 14
+        private const val STAT_NETWORK_P95_US = 15
 
         init {
             System.loadLibrary("droidscreen_native")
@@ -99,13 +106,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var currentMediaState: MediaState? = null
     private var currentVolumeLevel = 0
     private var currentVolumeMuted = false
-    private var nativeStarted = false
+    @Volatile private var nativeStarted = false
+    private var renderer: DisplayRenderer? = null
+    private var panelHz = 0f
+    private var wifiLogCallback: ConnectivityManager.NetworkCallback? = null
     private lateinit var inputSettings: InputSettings
     private lateinit var statsPanel: LinearLayout
     private lateinit var statsBitrate: TextView
     private lateinit var statsFps: TextView
     private lateinit var statsPacing: TextView
     private lateinit var statsStability: TextView
+    private lateinit var statsWifi: TextView
     private var statsVisible = false
     private var lastBytesReceived = 0L
     private var lastFramesDecoded = 0L
@@ -114,8 +125,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var chipFrames = 0L
     private var chipTime = 0L
     private var currentStatus = STATUS_WAITING
-    /** Set by authorizeDesktop (Wi-Fi only) just before a connection starts. */
-    @Volatile private var pendingWifiConnection = false
     private var streamOverWifi = false
     private val uiHandler = Handler(Looper.getMainLooper())
     private lateinit var wireless: WirelessManager
@@ -156,6 +165,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        getExternalFilesDir("logs")?.let { nativeSetLogDir(it.absolutePath) }
+        nativeSessionLog("app created (version ${packageManager.getPackageInfo(packageName, 0).versionName})")
+        registerWifiLogging()
         window.setDecorFitsSystemWindows(false)
         setContentView(R.layout.activity_main)
 
@@ -188,10 +200,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         statsFps = findViewById(R.id.stats_fps)
         statsPacing = findViewById(R.id.stats_pacing)
         statsStability = findViewById(R.id.stats_stability)
+        statsWifi = findViewById(R.id.stats_wifi)
 
         inputSettings = InputSettingsStore.load(this)
         wireless = WirelessManager(this)
-        wireless.startAdvertising(USBConnectionManager.PORT, nativeProtocolVersion())
 
         surfaceView.isFocusable = true
         surfaceView.isFocusableInTouchMode = true
@@ -218,24 +230,52 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        nativeSessionLog("app resumed")
         setImmersiveMode()
         // The Wi-Fi address may have changed while the app was in the background.
         if (currentStatus == STATUS_WAITING) renderWaitingDetail()
     }
 
+    override fun onPause() {
+        nativeSessionLog("app paused")
+        super.onPause()
+    }
+
+    override fun onStop() {
+        nativeSessionLog("app stopped (not visible)")
+        super.onStop()
+    }
+
+    /** Wi-Fi coming and going on the tablet side, for the session log. */
+    private fun registerWifiLogging() {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                nativeSessionLog("wifi: network available")
+            }
+            override fun onLost(network: Network) {
+                nativeSessionLog("wifi: network lost")
+            }
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                val addrs = lp.linkAddresses.joinToString { it.address.hostAddress ?: "?" }
+                nativeSessionLog("wifi: addresses $addrs")
+            }
+        }
+        cm.registerNetworkCallback(request, callback)
+        wifiLogCallback = callback
+    }
+
     override fun onDestroy() {
+        nativeSessionLog("app destroyed")
+        wifiLogCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+        wifiLogCallback = null
         uiHandler.removeCallbacks(hideDeckRunnable)
         uiHandler.removeCallbacks(statsUpdateRunnable)
         uiHandler.removeCallbacks(chipStatsRunnable)
-        wireless.stopAdvertising()
-        wireless.releaseLowLatencyWifi()
-        if (nativeStarted) {
-            // The receive thread may be blocked waiting on an approval
-            // dialog; release it first or nativeStop() could never join it.
-            pendingApproval?.decide(false)
-            nativeStop()
-            nativeStarted = false
-        }
+        stopRenderer()
         super.onDestroy()
     }
 
@@ -277,13 +317,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /**
-     * Run the panel at its highest refresh rate while streaming. A decoded
-     * frame waits for the next VSync before it is shown: at 60 Hz that is
-     * 8.3 ms on average, at 120 Hz 4.2 ms. The stream fps is unchanged; each
-     * frame is just shown sooner. The window mode is the strong vote; the
-     * surface vote keeps SurfaceFlinger from picking a lower multiple.
-     */
+    // Keep scanout fast even when the desktop is sending fewer frames.
     private fun requestSurfaceFrameRate(surface: Surface) {
         val display = window.decorView.display ?: return
         val current = display.mode
@@ -296,6 +330,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 it.preferredDisplayModeId = best.modeId
             }
         }
+        panelHz = best.refreshRate
         if (surface.isValid) {
             surface.setFrameRate(best.refreshRate,
                 Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
@@ -305,27 +340,43 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        if (nativeStarted) {
-            // Surface was recreated (e.g., app went to background and came back).
-            // Must restart native layer with the new Surface — old one is dead.
-            android.util.Log.i(TAG, "Surface recreated, restarting native layer")
-            pendingApproval?.decide(false)
-            nativeStop()
-            nativeStarted = false
-        }
-        nativeInit(holder.surface, USBConnectionManager.PORT)
-        nativeStarted = true
+        nativeSessionLog("surface created")
         requestSurfaceFrameRate(holder.surface)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         requestSurfaceFrameRate(holder.surface)
+        if (renderer?.width == width && renderer?.height == height) return
+        stopRenderer()
+        if (width <= 0 || height <= 0) return
+        renderer = DisplayRenderer(surfaceView, width, height, panelHz, ready = { input ->
+            nativeStarted = true
+            nativeInit(input, USBConnectionManager.PORT)
+            wireless.startAdvertising(USBConnectionManager.PORT, nativeProtocolVersion())
+        }, failure = { error ->
+            android.util.Log.e(TAG, "Front buffer unavailable", error)
+            nativeSessionLog("front buffer failed: $error")
+            stopRenderer()
+            updateStatusUI(STATUS_ERROR)
+            statusDetail.setText(R.string.front_buffer_error)
+        })
+    }
+
+    private fun stopRenderer() {
+        if (nativeStarted) {
+            nativeStarted = false
+            wireless.stopAdvertising()
+            wireless.releaseLowLatencyWifi()
+            pendingApproval?.decide(false)
+            nativeStop()
+        }
+        renderer?.close()
+        renderer = null
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        // Don't stop native here — surfaceCreated will handle restart.
-        // This avoids a race condition during rotation where surfaceDestroyed
-        // is called immediately followed by surfaceCreated.
+        nativeSessionLog("surface destroyed")
+        stopRenderer()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -450,7 +501,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun bindDeckInputModes(overlay: DeckOverlayView) {
         val fingerIcons = mapOf(
             FingerInputMode.NATIVE_TOUCH to R.drawable.ic_ph_hand_pointing,
-            FingerInputMode.MOUSE_CURSOR to R.drawable.ic_ph_cursor
         )
         val stylusIcons = mapOf(
             StylusInputMode.NATIVE_PEN to R.drawable.ic_ph_pen,
@@ -534,23 +584,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
             val jitterUs = stats[STAT_JITTER_US]
             val jitterMs = jitterUs / 1000.0
-            // p50 of the last ~2 s of rendered frames (real render time).
-            val capRenderMs = stats[STAT_CAP_RENDER_P50_US] / 1000.0
-            val recvRenderMs = stats[STAT_RECV_RENDER_P50_US] / 1000.0
+            // p50 of the last ~2 s of GL submissions.
+            val capSubmitMs = stats[STAT_CAP_SUBMIT_P50_US] / 1000.0
+            val recvSubmitMs = stats[STAT_RECV_SUBMIT_P50_US] / 1000.0
             val rttMs = stats[STAT_RTT_US] / 1000.0
             val clockUncMs = stats[STAT_CLOCK_UNCERTAINTY_US] / 1000.0
-            statsPacing.text = if (capRenderMs > 0.0) {
+            statsPacing.text = if (capSubmitMs > 0.0) {
                 String.format(
-                    "Latency p50: %.1fms screen→tablet (±%.1f) · and %.1f · rtt %.1f",
-                    capRenderMs, clockUncMs, recvRenderMs, rttMs
+                    "Latency p50: %.1fms capture→GL (±%.1f) · recv→GL %.1f · rtt %.1f",
+                    capSubmitMs, clockUncMs, recvSubmitMs, rttMs
                 )
             } else {
                 String.format(
-                    "Latency p50: -- screen→tablet · and %.1f · rtt %.1f",
-                    recvRenderMs, rttMs
+                    "Latency p50: -- capture→GL · recv→GL %.1f · rtt %.1f",
+                    recvSubmitMs, rttMs
                 )
             }
 
+            if (streamOverWifi) {
+                val network = stats[STAT_NETWORK_P95_US]
+                val p95 = if (network > 0) String.format("%.1f ms", network / 1000.0) else "—"
+                val state = if (stats[STAT_AWDL_PAUSED] == 1L) R.string.awdl_paused else R.string.wifi_standard
+                statsWifi.text = getString(R.string.wifi_latency, p95, getString(state))
+            }
             val totalFed = stats[2]
             val errors = stats[3]
             val skipped = stats[STAT_SKIPPED]
@@ -577,9 +633,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val elapsed = (now - chipTime) / 1_000_000_000.0
         if (chipTime != 0L && elapsed > 0.1) {
             val fps = (stats[1] - chipFrames) / elapsed
-            val latencyMs = stats[STAT_CAP_RENDER_P50_US] / 1000.0
+            val latencyMs = stats[STAT_CAP_SUBMIT_P50_US] / 1000.0
             val latency = if (latencyMs > 0.0) String.format("%.0f", latencyMs) else "--"
-            deckOverlay?.setStats(String.format("%s ms · %.0f fps ·", latency, fps), streamOverWifi)
+            deckOverlay?.setStats(String.format("GL %s ms · %.0f fps ·", latency, fps), streamOverWifi)
         } else {
             deckOverlay?.setStats("-- ms · -- fps ·", streamOverWifi)
         }
@@ -681,14 +737,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      * This is called from a native thread — must post to UI thread.
      */
     @Suppress("unused") // Called from JNI
-    fun onNativeStatusChanged(status: Int) {
+    fun onNativeStatusChanged(status: Int, wifi: Boolean) {
         runOnUiThread {
-            updateStatusUI(status)
+            if (nativeStarted) updateStatusUI(status, wifi)
         }
     }
 
-    private fun updateStatusUI(status: Int) {
+    private fun updateStatusUI(status: Int, wifi: Boolean = false) {
         currentStatus = status
+        streamOverWifi = status == STATUS_CONNECTED && wifi
+        statsWifi.visibility = if (streamOverWifi) View.VISIBLE else View.GONE
+        if (streamOverWifi) wireless.acquireLowLatencyWifi() else wireless.releaseLowLatencyWifi()
         when (status) {
             STATUS_WAITING -> {
                 closeStatsPanel()
@@ -696,13 +755,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 showStatusScreen()
                 setStatusPill("Waiting for a Mac", LinkLine.CABLE)
                 renderWaitingDetail()
-                wireless.releaseLowLatencyWifi()
             }
             STATUS_CONNECTED -> {
-                wireless.acquireLowLatencyWifi()
                 hideDeckAndControls()
-                streamOverWifi = pendingWifiConnection
-                pendingWifiConnection = false
                 statusOverlay.visibility = View.GONE
                 statusHero.waiting = false
                 deckEdge.wifi = streamOverWifi
@@ -714,7 +769,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 hideDeckAndControls()
                 showStatusScreen()
                 setStatusPill("Reconnecting…", LinkLine.WARN)
-                wireless.releaseLowLatencyWifi()
                 renderWaitingDetail(headline = "Disconnected from your Mac")
             }
             STATUS_ERROR -> {
@@ -888,14 +942,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Suppress("unused") // Called from JNI
     fun authorizeDesktop(desktopId: String, name: String, presentedToken: String): String? {
         wireless.tokenIfTrusted(desktopId, presentedToken)?.let {
-            pendingWifiConnection = true
             return it
         }
 
         val request = PendingApproval(name)
         pendingApproval = request
+        if (!nativeStarted) request.decide(false)
         runOnUiThread {
-            if (isFinishing || isDestroyed) {
+            if (!nativeStarted || isFinishing || isDestroyed) {
                 request.decide(false)
                 return@runOnUiThread
             }
@@ -904,7 +958,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         request.latch.await(APPROVAL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         runOnUiThread { hideApprovalPrompt(request) }
         pendingApproval = null
-        if (request.approved) pendingWifiConnection = true
         return if (request.approved) wireless.trust(desktopId, name) else null
     }
 
@@ -946,6 +999,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private external fun nativeInit(surface: Surface, port: Int)
     private external fun nativeStop()
+    private external fun nativeSetLogDir(dir: String)
+    private external fun nativeSessionLog(msg: String)
     private external fun nativeProtocolVersion(): Int
     external fun nativeSendTouch(
         action: Int,

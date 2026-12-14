@@ -10,6 +10,8 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <mutex>
+#include <string>
 
 extern "C" {
 #include "droidscreen/protocol.h"
@@ -65,10 +67,17 @@ public:
     /// Check if the socket is connected.
     bool is_connected() const { return fd_ != kInvalidSocket; }
 
+    /// Why the last socket operation on this connection failed ("" if none).
+    std::string last_error() const;
+
 private:
     void configure_socket();
+    /// Logs a socket failure as "[tcp] ..." and remembers it for last_error().
+    void record_error(const char* fmt, ...);
 
     socket_t fd_;
+    mutable std::mutex error_mutex_;
+    std::string last_error_;
 
 #ifdef _WIN32
     static bool wsa_initialized_;

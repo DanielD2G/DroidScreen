@@ -2,16 +2,13 @@
  * DroidScreen - H.264 hardware decoder implementation
  *
  * Uses the Android NDK AMediaCodec API to decode H.264 NAL units
- * and render directly to an ANativeWindow (SurfaceView).
+ * and feed the front buffer renderer through SurfaceTexture.
  *
  * Two operation modes (never mixed on one codec):
  *   - Sync (Qualcomm): the feed thread dequeues input buffers; a dedicated
  *     output thread (owned here) is the single consumer of
  *     dequeueOutputBuffer/releaseOutputBuffer.
  *   - Async (others): AMediaCodec async callbacks, event-driven
- *
- * Both modes report real render times via AMediaCodec_setOnFrameRenderedCallback
- * (API 33), which works with sync dequeue too.
  *
  * Vendor-specific low-latency flags sourced from Moonlight's
  * MediaCodecHelper.java — unrecognized keys are silently ignored.
@@ -61,16 +58,12 @@ struct DecoderContext {
     DecoderVendorHints hints;
     bool          configured;
     bool          async_mode;
-    DecoderRenderMode render_mode;
 
     /* Wakeup callback — invoked from MediaCodec's internal thread */
     decoder_wakeup_fn wakeup_fn;
     void             *wakeup_userdata;
 
-    /* Output observers */
-    decoder_released_fn       released_fn;
-    decoder_frame_rendered_fn frame_rendered_fn;
-    void                     *output_userdata;
+    decoder_output_fn output;
 
     /* Sync mode output thread */
     pthread_t         output_thread;
@@ -162,15 +155,6 @@ static void on_async_error(AMediaCodec *codec, void *userdata,
     LOGE("decoder_async: error %d: %s", (int)error, detail ? detail : "unknown");
 }
 
-static void on_frame_rendered(AMediaCodec *codec, void *userdata,
-                              int64_t media_time_us, int64_t system_nano) {
-    (void)codec;
-    DecoderContext *ctx = static_cast<DecoderContext*>(userdata);
-    if (ctx->frame_rendered_fn) {
-        ctx->frame_rendered_fn(ctx->output_userdata, media_time_us, system_nano);
-    }
-}
-
 /* ---- Sync output thread ----
  * The only caller of dequeueOutputBuffer/releaseOutputBuffer in sync mode.
  * Blocks in dequeueOutputBuffer (no locks held), then takes every other
@@ -186,6 +170,7 @@ static void log_output_format(DecoderContext *ctx) {
 
 static void* output_thread_func(void *arg) {
     DecoderContext *ctx = static_cast<DecoderContext*>(arg);
+    // Match Android THREAD_PRIORITY_URGENT_DISPLAY on the output and GL threads.
     setpriority(PRIO_PROCESS, 0, -8);
     LOGI("decoder_output: thread started");
 
@@ -241,33 +226,13 @@ static void stop_output_thread(DecoderContext *ctx) {
 
 /* ---- Public API ---- */
 
-static AMediaCodec* create_codec_instance(const char *mime,
-                                          const char *codec_name) {
-    AMediaCodec *codec = nullptr;
-    if (codec_name && codec_name[0] != '\0') {
-        codec = AMediaCodec_createCodecByName(codec_name);
-        if (codec) {
-            LOGI("decoder_create: using codec by name: %s", codec_name);
-            return codec;
-        }
-        LOGW("decoder_create: createCodecByName(%s) failed, falling back to mime",
-             codec_name);
-    }
-
-    codec = AMediaCodec_createDecoderByType(mime);
-    if (codec) {
-        LOGI("decoder_create: using decoder by mime: %s", mime);
-    }
-    return codec;
-}
-
 static bool recreate_codec(DecoderContext *ctx) {
     if (!ctx) return false;
     if (ctx->codec) {
         AMediaCodec_delete(ctx->codec);
         ctx->codec = nullptr;
     }
-    ctx->codec = create_codec_instance(ctx->mime, ctx->codec_name);
+    ctx->codec = AMediaCodec_createCodecByName(ctx->codec_name);
     return ctx->codec != nullptr;
 }
 
@@ -310,27 +275,22 @@ DecoderContext* decoder_create(ANativeWindow *window,
                                const char *mime,
                                const char *codec_name,
                                const DecoderVendorHints *hints) {
-    if (!mime || mime[0] == '\0') {
-        mime = "video/avc";
-    }
+    if (!mime || !*mime || !codec_name || !*codec_name) return nullptr;
 
     auto *ctx = new DecoderContext();
     ctx->window      = window;
     ctx->configured  = false;
     ctx->async_mode  = false;
-    ctx->render_mode = RENDER_MODE_LOWEST_LATENCY;
     ctx->wakeup_fn   = nullptr;
-    ctx->released_fn = nullptr;
-    ctx->frame_rendered_fn = nullptr;
-    ctx->output_userdata = nullptr;
+    ctx->output = nullptr;
     ctx->output_thread_started = false;
     ctx->output_running.store(false, std::memory_order_relaxed);
     ctx->hints       = hints ? *hints : DecoderVendorHints{};
     snprintf(ctx->mime, sizeof(ctx->mime), "%s", mime);
     snprintf(ctx->codec_name, sizeof(ctx->codec_name), "%s",
-             codec_name ? codec_name : "");
+             codec_name);
 
-    ctx->codec = create_codec_instance(ctx->mime, ctx->codec_name);
+    ctx->codec = AMediaCodec_createCodecByName(ctx->codec_name);
     if (!ctx->codec) {
         LOGE("decoder_create: failed to create AMediaCodec for %s (%s)",
              ctx->mime, ctx->codec_name);
@@ -352,27 +312,12 @@ void decoder_set_wakeup(DecoderContext *ctx, decoder_wakeup_fn fn, void *userdat
     }
 }
 
-void decoder_set_output_callbacks(DecoderContext *ctx,
-                                  decoder_released_fn released_fn,
-                                  decoder_frame_rendered_fn frame_rendered_fn,
-                                  void *userdata) {
-    if (ctx) {
-        ctx->released_fn = released_fn;
-        ctx->frame_rendered_fn = frame_rendered_fn;
-        ctx->output_userdata = userdata;
-    }
-}
-
-void decoder_set_render_mode(DecoderContext *ctx, DecoderRenderMode mode) {
-    if (ctx) {
-        ctx->render_mode = mode;
-        LOGI("decoder_set_render_mode: %s",
-             mode == RENDER_MODE_LOWEST_LATENCY ? "LOWEST_LATENCY" : "SMOOTH");
-    }
+void decoder_set_output(DecoderContext *ctx, decoder_output_fn output) {
+    ctx->output = output;
 }
 
 int decoder_configure(DecoderContext *ctx, int width, int height, int fps) {
-    if (!ctx || !ctx->codec) {
+    if (!ctx || !ctx->codec || !ctx->output) {
         return -1;
     }
 
@@ -441,14 +386,6 @@ int decoder_configure(DecoderContext *ctx, int width, int height, int fps) {
             LOGW("decoder_configure: configure failed attempt=%d status=%d",
                  attempt, (int)status);
             continue;
-        }
-
-        /* Real render timestamps (API 33). Purely informational: a codec that
-         * refuses it still decodes, it just reports no render samples. */
-        media_status_t fr = AMediaCodec_setOnFrameRenderedCallback(
-            ctx->codec, on_frame_rendered, ctx);
-        if (fr != AMEDIA_OK) {
-            LOGW("decoder_configure: setOnFrameRenderedCallback failed (%d)", (int)fr);
         }
 
         status = AMediaCodec_start(ctx->codec);
@@ -547,25 +484,12 @@ int32_t decoder_pop_input(DecoderContext *ctx) {
 
 static void release_output(DecoderContext *ctx, size_t index,
                            int64_t pts_us, bool render) {
-    /* Rendered frames are released with an explicit timestamp of "now"
-     * (present as soon as possible, same as render=true with our synthetic,
-     * always-past PTS). It also matters for measurement: with plain
-     * releaseOutputBuffer(true) Codec2 (POCO Pad, c2.qti) reports
-     * onFrameRendered systemNano = presentationTimeUs * 1000, i.e. the
-     * requested time, not the real one. With an explicit CLOCK_MONOTONIC
-     * timestamp it reports the actual presentation (VSync-aligned).
-     * RENDER_MODE_SMOOTH would present at the next VSync; both modes render
-     * immediately today. */
-    if (render) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        AMediaCodec_releaseOutputBufferAtTime(ctx->codec, index,
-            (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec);
-    } else {
+    const int64_t timestamp = ctx->output(pts_us, render);
+    if (!timestamp) {
         AMediaCodec_releaseOutputBuffer(ctx->codec, index, false);
-    }
-    if (ctx->released_fn) {
-        ctx->released_fn(ctx->output_userdata, pts_us, render);
+    } else if (AMediaCodec_releaseOutputBufferAtTime(ctx->codec, index, timestamp) != AMEDIA_OK) {
+        ctx->output(pts_us, false);
+        LOGE("Failed to release decoder output to SurfaceTexture");
     }
 }
 

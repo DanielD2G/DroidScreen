@@ -46,6 +46,7 @@ void ds_frame_parse_flags(uint8_t flags, int *is_keyframe, int *is_config);
 #define DS_VIDEO_TELEMETRY_VERSION 3u
 #define DS_VIDEO_TELEMETRY_SIZE 80u
 #define DS_VIDEO_TELEMETRY_FLAG_IDLE 0x00000001u
+#define DS_VIDEO_TELEMETRY_FLAG_AWDL_PAUSED 0x00000002u
 
 typedef struct {
     uint64_t sequence;

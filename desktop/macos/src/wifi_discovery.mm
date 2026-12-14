@@ -116,6 +116,7 @@ struct WifiDiscovery::Impl {
             tablet.id = txt_value(txt_len, txt, "id");
             tablet.width = to_u32(txt_value(txt_len, txt, "w"));
             tablet.height = to_u32(txt_value(txt_len, txt, "h"));
+            tablet.dpi100 = to_u32(txt_value(txt_len, txt, "dpi100"));
             tablet.protocol_version = to_u32(txt_value(txt_len, txt, "v"));
             ok = !tablet.id.empty();
         }

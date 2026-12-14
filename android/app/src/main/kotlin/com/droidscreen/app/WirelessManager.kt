@@ -63,6 +63,8 @@ class WirelessManager(private val context: Context) {
     fun startAdvertising(port: Int, protocolVersion: Int) {
         if (registrationListener != null) return
         val (w, h) = nativePanelSizeLandscape()
+        val metrics = context.resources.displayMetrics
+        val dpi = (metrics.xdpi + metrics.ydpi) / 2f
         val info = NsdServiceInfo().apply {
             serviceName = deviceName
             serviceType = SERVICE_TYPE
@@ -70,6 +72,7 @@ class WirelessManager(private val context: Context) {
             setAttribute("id", tabletId)
             setAttribute("w", w.toString())
             setAttribute("h", h.toString())
+            setAttribute("dpi100", kotlin.math.round(dpi * 100).toInt().toString())
             setAttribute("v", protocolVersion.toString())
         }
         val listener = object : NsdManager.RegistrationListener {

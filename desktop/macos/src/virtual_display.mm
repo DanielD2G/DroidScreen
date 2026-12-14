@@ -66,7 +66,7 @@ VirtualDisplay::~VirtualDisplay() {
 }
 
 bool VirtualDisplay::create(uint32_t width, uint32_t height,
-                            uint32_t fps, bool hidpi) {
+                            uint32_t fps, bool hidpi, double width_mm, double height_mm) {
     if (active_) {
         fprintf(stderr, "[vdisplay] already active, destroying first\n");
         destroy();
@@ -98,21 +98,12 @@ bool VirtualDisplay::create(uint32_t width, uint32_t height,
     uint32_t framebuffer_w = hidpi ? width * 2 : width;
     uint32_t framebuffer_h = hidpi ? height * 2 : height;
 
-    // Physical size in mm.
-    // Use a PPI that makes sense for the display type:
-    // - HiDPI: 220 PPI (typical Retina density, like MacBook Pro)
-    // - LoDPI: 110 PPI (typical external monitor density)
-    // sizeInMillimeters is computed from the FRAMEBUFFER pixels and PPI.
-    double ppi = hidpi ? 220.0 : 110.0;
-    CGSize physicalSize = CGSizeMake(
-        (double)framebuffer_w / ppi * 25.4,
-        (double)framebuffer_h / ppi * 25.4);
-
+    // The physical panel is independent of virtual resolution and Retina scale.
+    CGSize physicalSize = CGSizeMake(width_mm, height_mm);
     fprintf(stderr, "[vdisplay] creating: logical=%ux%u, framebuffer=%ux%u, "
-            "hidpi=%s, ppi=%.0f, physical=%.0fx%.0fmm\n",
+            "hidpi=%s, physical=%.1fx%.1fmm\n",
             width, height, framebuffer_w, framebuffer_h,
-            hidpi ? "YES" : "NO", ppi,
-            physicalSize.width, physicalSize.height);
+            hidpi ? "YES" : "NO", width_mm, height_mm);
 
     // 1. Create descriptor.
     CGVirtualDisplayDescriptor *desc =

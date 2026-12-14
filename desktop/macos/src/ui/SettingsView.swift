@@ -259,8 +259,7 @@ struct DisplayPane: View {
                 CableToggle(isOn: $settings.retina)
             }
             FormRow(label: "Frame rate", help: fpsHelp) {
-                Segmented(options: [(30, "30"), (60, "60"), (120, "120")], selection: $settings.fps,
-                          disabled: allow120 ? [] : [120])
+                Segmented(options: [(30, "30"), (60, "60"), (120, "120")], selection: $settings.fps)
             }
             FormRow(label: "Still-screen refresh", help: "Keeps the tablet responsive while saving battery") {
                 Segmented(options: SettingsStore.idleOptions.map { ($0, "\($0)") }, selection: $settings.idleFps)
@@ -270,26 +269,16 @@ struct DisplayPane: View {
                            labels: [5, 20, 40, 60, 80], unit: "Mbps")
             }
         }
-        .onChange(of: allow120) { _ in enforce120() }
-        .onChange(of: settings.deviceKey) { _ in enforce120() }
     }
 
-    /// The Mac's encoder can't do 120 fps at 2560 × 1600 (~11 ms per frame);
-    /// it can with Retina off at 1920 × 1200 or below.
-    private var allow120: Bool { !settings.retina && settings.resolution >= 1 }
-
     private var fpsHelp: String {
-        if !allow120 { return "120 fps needs Retina off and 1920 × 1200 or lower" }
         switch settings.fps {
-        case 120: return "Smoothest motion; best over USB"
+        case 120: return "Best with hardware HEVC decoding and a 120 Hz display"
         case 30: return "Smoothest on crowded networks"
         default: return "60 fps recommended over Wi-Fi"
         }
     }
 
-    private func enforce120() {
-        if !allow120 && settings.fps == 120 { settings.fps = 60 }
-    }
 }
 
 struct ResolutionPicker: View {
@@ -384,6 +373,20 @@ struct GeneralPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            FormRow(label: "Low-latency Wi-Fi", help: "Pauses Apple Wireless Direct Link during Wi-Fi streams. AirDrop, Sidecar and Universal Control may be unavailable until you disconnect.") {
+                HStack(spacing: 10) {
+                    CableToggle(isOn: Binding(get: { model.lowLatencyWifi }, set: {
+                        model.host?.uiSetLowLatencyWifi($0)
+                    }))
+                    .accessibilityLabel("Low-latency Wi-Fi")
+                    Text(model.wifiLatencyStatus)
+                        .font(DSFont.ui(13)).foregroundColor(DS.text)
+                }
+                if model.wifiApproval {
+                    Button("Open Login Items") { model.host?.uiApproveWifiHelper() }
+                        .buttonStyle(DSButtonStyle())
+                }
+            }
             FormRow(label: "Measure link", help: speedHelp) {
                 HStack(spacing: 10) {
                     Button {

@@ -82,6 +82,12 @@
             android:text="Pacing: --" />
 
         <TextView
+            android:id="@+id/stats_wifi"
+            style="@style/DsStatsLine"
+            android:layout_marginTop="4dp"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/stats_stability"
             style="@style/DsStatsLine"
             android:layout_marginTop="4dp"

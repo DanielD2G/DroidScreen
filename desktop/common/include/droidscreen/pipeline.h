@@ -2,21 +2,22 @@
  * DroidScreen Desktop - Pipeline orchestrator
  *
  * Pipeline for near-zero latency:
- *   Stage 1 (SCK thread):    Capture callback -> push to capture_queue (newest only)
+ *   Stage 1 (SCK thread):    Capture callback -> push to the capture slot (newest only)
  *   Stage 2 (encode thread): Take an encode permit, pop the newest frame,
  *                            encoder->encode() (VT fires async)
  *   Stage 3 (VT callback):   Push encoded packets to send_queue (never blocks)
  *   Stage 4 (send thread):   Pop send_queue -> TCP send
  *
- * Admission control: at most kMaxEncodesInFlight submits exist between the
+ * Admission control: at most encode_limit_ submits exist between the
  * encoder and the send thread's pop. A submit's permit is released when its
  * last packet is popped for sending (or the encoder drops it), so the send
- * queue never holds more than one submit's packets (CONFIG + frame) and newer
- * captures replace older ones in capture_queue while the link is busy.
+ * queue stays bounded even during a socket stall. Newer
+ * captures replace older ones in the capture slot while the link is busy.
  */
 
 #pragma once
 
+#include "droidscreen/latest_frame.h"
 #include <cstdint>
 #include <functional>
 #include <thread>
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include <memory>
+#include <string>
 
 #include "droidscreen/capturer.h"
 #include "droidscreen/deck_manager.h"
@@ -75,6 +77,10 @@ public:
     /// True if the pipeline is actively running.
     bool is_running() const { return running_.load(); }
 
+    /// Why the pipeline stopped on its own: the first failure, with the
+    /// socket error when there was one. Empty while running or after stop().
+    std::string failure_reason() const;
+
     /// Number of frames encoded so far.
     uint64_t frames_encoded() const { return frames_encoded_.load(); }
 
@@ -88,10 +94,12 @@ public:
     ds_codec_t accepted_codec() const { return accepted_codec_; }
     int64_t last_encode_us() const { return last_encode_us_.load(); }
     /// Sum of VT submit-to-output times and the number of samples, for averaging.
+    uint64_t wait_us_sum() const { return wait_us_sum_.load(); }
     uint64_t encode_us_sum() const { return encode_us_sum_.load(); }
     uint64_t encode_samples() const { return encode_samples_.load(); }
     int64_t last_send_us() const { return last_send_us_.load(); }
     int64_t last_capture_to_send_us() const { return last_capture_to_send_us_.load(); }
+    void set_awdl_paused(bool paused) { awdl_paused_.store(paused); }
     size_t capture_queue_depth() const;
     size_t send_queue_depth() const;
 
@@ -103,7 +111,7 @@ private:
                    ds_codec_t preferred_codec,
                    uint8_t codec_caps);
 
-    // Thread: pop frames from capture_queue and submit to encoder.
+    // Thread: pop frames from the capture slot and submit to encoder.
     // VT callback pushes results to send_queue (never blocks on TCP).
     void encode_loop();
 
@@ -144,7 +152,7 @@ private:
 
     // --- Capture queue: newest-frame-wins (not FIFO) ---
     // Only holds the most recent frame; stale frames are dropped.
-    std::deque<CapturedFrame> capture_queue_;
+    LatestFrame latest_frame_;
     std::mutex capture_mutex_;
     std::condition_variable capture_cv_;
     std::function<void(const CapturedFrame&)> capture_callback_;
@@ -159,7 +167,7 @@ private:
         Pipeline* owner;
         ~EncodePermit() { owner->release_encode_permit(); }
     };
-    static constexpr int kMaxEncodesInFlight = 1;
+    int encode_limit_ = 1;
     int encodes_in_flight_ = 0;           // guarded by capture_mutex_
     std::shared_ptr<EncodePermit> acquire_encode_permit_locked();
     void release_encode_permit();
@@ -206,6 +214,9 @@ private:
     std::thread watchdog_thread_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> awdl_paused_{false};
+    mutable std::mutex failure_mutex_;
+    std::string failure_reason_;
     std::atomic<bool> capturer_restarting_{false};
     std::atomic<uint64_t> frames_encoded_{0};
     std::atomic<uint64_t> frames_captured_{0};
@@ -215,6 +226,7 @@ private:
     std::atomic<uint64_t> bytes_sent_{0};
     std::atomic<int64_t>  last_rtt_us_{0};
     std::atomic<int64_t>  last_encode_us_{0};
+    std::atomic<uint64_t> wait_us_sum_{0};
     std::atomic<uint64_t> encode_us_sum_{0};
     std::atomic<uint64_t> encode_samples_{0};
     std::atomic<int64_t>  last_send_us_{0};

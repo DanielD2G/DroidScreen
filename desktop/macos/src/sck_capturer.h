@@ -1,7 +1,7 @@
 /*
  * DroidScreen macOS - ScreenCaptureKit screen capturer
  *
- * Uses SCStream to capture the display at up to 60 fps.
+ * One SCStream per session, delivering native NV12 surfaces.
  * Frames are delivered as CVPixelBufferRef via the SCStreamOutput
  * delegate protocol.
  */
@@ -69,10 +69,7 @@ private:
     SCStream* stream_                  = nullptr;
     SCKCapturerDelegate* delegate_     = nullptr;
 
-    bool has_display_index_ = false;
-    uint32_t display_index_ = 0;
-
-    bool has_display_id_ = false;
+    bool configure(bool by_id, uint32_t display, uint32_t width, uint32_t height, uint32_t fps);
     uint32_t display_id_ = 0;
     uint32_t configured_capture_width_ = 0;
     uint32_t configured_capture_height_ = 0;

@@ -53,16 +53,19 @@ static void release_cv_pixel_buffer(void* /*release_ctx*/, void* native_handle) 
     std::vector<uint8_t> _previousMotionSample;
 }
 @property (nonatomic, assign) droidscreen::SCKCapturer* owner;
-@property (nonatomic, assign) int sampleCount;
+@property (nonatomic, strong) id<NSObject> activity;
+
 @end
 
 @implementation SCKCapturerDelegate
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
-    if (!_owner) return;
     NSString* message = error.localizedDescription ?: @"ScreenCaptureKit stream stopped";
-    _owner->handle_stream_error(message.UTF8String);
+    // Serialize delegate errors with delivery and owner detachment.
+    dispatch_async(sck_output_queue(), ^{
+        if (self.owner) self.owner->handle_stream_error(message.UTF8String);
+    });
 }
 
 - (float)measureMotionScore:(CVPixelBufferRef)pixelBuf {
@@ -123,90 +126,13 @@ static void release_cv_pixel_buffer(void* /*release_ctx*/, void* native_handle) 
 
     const int64_t arrival_us = steady_now_us();
 
-    // Check frame status -- skip idle frames.
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(
-        sampleBuffer, false);
-    if (attachments && CFArrayGetCount(attachments) > 0) {
-        CFDictionaryRef dict =
-            (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-
-        CFTypeRef statusRef = nullptr;
-        if (dict) {
-            statusRef = CFDictionaryGetValue(
-                dict, (__bridge CFStringRef)SCStreamFrameInfoStatus);
-        }
-        if (statusRef) {
-            CFNumberRef statusNum = (CFNumberRef)statusRef;
-            int64_t status = 0;
-            CFNumberGetValue(statusNum, kCFNumberSInt64Type, &status);
-            // SCFrameStatus: 0=Complete, 1=Idle, 2=Blank, 3=Suspended, 4=Started
-            if (status == 1 /* Idle */) {
-                // Notify with is_idle=true so the pipeline can skip encoding.
-                CVPixelBufferRef pixelBuf =
-                    CMSampleBufferGetImageBuffer(sampleBuffer);
-                if (pixelBuf) {
-                    droidscreen::CapturedFrame frame;
-                    frame.native_handle = nullptr;
-                    frame.release_ctx = nullptr;
-                    frame.release_fn = nullptr;
-                    frame.width  = (uint32_t)CVPixelBufferGetWidth(pixelBuf);
-                    frame.height = (uint32_t)CVPixelBufferGetHeight(pixelBuf);
-                    frame.timestamp_us = 0;
-                    frame.is_idle = true;
-                    _owner->deliver_frame(frame);
-                }
-                return;
-            }
-            if (status != 0 /* Complete */) {
-                return;  // Skip blank/suspended/started frames.
-            }
-        }
-    }
-
+    // A status describes the compositor update, not the presence of pixels.
+    // Forward every usable image. Empty notifications never consume a slot.
+    if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferDataIsReady(sampleBuffer)) return;
     CVPixelBufferRef pixelBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixelBuf) return;
     float motionScore = motion_diagnostics_enabled()
         ? [self measureMotionScore:pixelBuf] : 0.0f;
-
-    if (_sampleCount < 5) {
-        CVReturn lockStatus =
-            CVPixelBufferLockBaseAddress(pixelBuf, kCVPixelBufferLock_ReadOnly);
-        if (lockStatus == kCVReturnSuccess && CVPixelBufferGetPlaneCount(pixelBuf) > 0) {
-            const uint8_t* yPlane =
-                static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pixelBuf, 0));
-            size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuf, 0);
-            size_t yWidth = CVPixelBufferGetWidthOfPlane(pixelBuf, 0);
-            size_t yHeight = CVPixelBufferGetHeightOfPlane(pixelBuf, 0);
-            size_t stepX = std::max<size_t>(1, yWidth / 96);
-            size_t stepY = std::max<size_t>(1, yHeight / 54);
-            uint64_t total = 0;
-            uint64_t totalSq = 0;
-            uint64_t count = 0;
-            uint64_t nonBlack = 0;
-            for (size_t y = 0; y < yHeight; y += stepY) {
-                const uint8_t* row = yPlane + y * yStride;
-                for (size_t x = 0; x < yWidth; x += stepX) {
-                    uint8_t v = row[x];
-                    total += v;
-                    totalSq += (uint64_t)v * (uint64_t)v;
-                    nonBlack += v > 8 ? 1 : 0;
-                    count++;
-                }
-            }
-            double mean = count ? (double)total / (double)count : 0.0;
-            double variance = count
-                ? (double)totalSq / (double)count - mean * mean
-                : 0.0;
-            double nonBlackRatio = count ? (double)nonBlack / (double)count : 0.0;
-            fprintf(stderr,
-                    "[sck] frame sample %d mean=%.2f variance=%.2f non_black=%.4f size=%zux%zu\n",
-                    _sampleCount + 1, mean, variance, nonBlackRatio,
-                    yWidth, yHeight);
-            fflush(stderr);
-            CVPixelBufferUnlockBaseAddress(pixelBuf, kCVPixelBufferLock_ReadOnly);
-        }
-        _sampleCount++;
-    }
 
     // Retain the pixel buffer so it survives beyond this callback.
     // The pipeline must release it after encoding.
@@ -272,218 +198,93 @@ bool SCKCapturer::init_with_display_id(uint32_t cg_display_id,
                                        uint32_t capture_width,
                                        uint32_t capture_height,
                                        uint32_t target_fps) {
-    has_display_id_ = true;
-    display_id_ = cg_display_id;
-    configured_capture_width_ = capture_width;
-    configured_capture_height_ = capture_height;
-    configured_target_fps_ = target_fps;
-    has_display_index_ = false;
-
-    __block bool success = false;
-    __block SCDisplay* chosen_display = nil;
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-    [SCShareableContent getShareableContentWithCompletionHandler:
-        ^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-            if (error || !content) {
-                fprintf(stderr, "[sck] getShareableContent failed: %s\n",
-                        error ? [[error localizedDescription] UTF8String]
-                              : "nil content");
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-
-            for (SCDisplay *d in content.displays) {
-                if (d.displayID == cg_display_id) {
-                    chosen_display = d;
-                    break;
-                }
-            }
-
-            if (!chosen_display) {
-                fprintf(stderr, "[sck] display ID %u not found in SCK\n",
-                        cg_display_id);
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-
-            success = true;
-            dispatch_semaphore_signal(sem);
-        }];
-
-    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC);
-    if (dispatch_semaphore_wait(sem, timeout) != 0) {
-        fprintf(stderr, "[sck] getShareableContent timed out (10s) — permission denied?\n");
-        return false;
-    }
-    if (!success) return false;
-
-    // SCDisplay.width/height returns LOGICAL (point) resolution.
-    uint32_t display_logical_w = (uint32_t)chosen_display.width;
-    uint32_t display_logical_h = (uint32_t)chosen_display.height;
-
-    fprintf(stderr, "[sck] display ID %u: logical=%ux%u\n",
-            cg_display_id, display_logical_w, display_logical_h);
-
-    // Use explicit capture dimensions if provided, otherwise use the display's
-    // logical resolution. For HiDPI displays, capturing at the logical resolution
-    // makes SCK downsample from the 2x framebuffer — producing sharp output.
-    width_  = (capture_width > 0)  ? capture_width  : display_logical_w;
-    height_ = (capture_height > 0) ? capture_height : display_logical_h;
-
-    SCContentFilter* filter = nil;
-    if (@available(macOS 13.0, *)) {
-        filter = [[SCContentFilter alloc] initWithDisplay:chosen_display
-                                    excludingApplications:@[]
-                                         exceptingWindows:@[]];
-    }
-    if (!filter) {
-        filter = [[SCContentFilter alloc] initWithDisplay:chosen_display
-                                         excludingWindows:@[]];
-    }
-
-    SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
-    config.width  = width_;
-    config.height = height_;
-    // Capture at the virtual display's refresh (>= 120 Hz) even for a 60 fps
-    // stream: each delivered frame is fresher. The pipeline still encodes at
-    // most target_fps frames per second (always the newest capture).
-    config.minimumFrameInterval = CMTimeMake(1, std::max<uint32_t>(target_fps, 120));
-    // The pipeline still keeps only the freshest frame. A deeper SCK queue gives
-    // macOS enough recyclable buffers when VT and idle resend briefly retain one.
-    config.queueDepth = 8;
-    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    config.showsCursor = YES;
-
-    fprintf(stderr, "[sck] initialized for display ID %u (capture=%ux%u, fps=%u)\n",
-            cg_display_id, width_, height_, target_fps);
-
-    delegate_ = [[SCKCapturerDelegate alloc] init];
-    delegate_.owner = this;
-
-    stream_ = [[SCStream alloc] initWithFilter:filter
-                                 configuration:config
-                                      delegate:delegate_];
-
-    NSError* addErr = nil;
-    [stream_ addStreamOutput:delegate_
-                        type:SCStreamOutputTypeScreen
-              sampleHandlerQueue:sck_output_queue()
-                       error:&addErr];
-    if (addErr) {
-        fprintf(stderr, "[sck] addStreamOutput failed: %s\n",
-                [[addErr localizedDescription] UTF8String]);
-        return false;
-    }
-
-    fprintf(stderr, "[sck] initialized for display ID %u (capture=%ux%u)\n",
-            cg_display_id, width_, height_);
-    return true;
+    return configure(true, cg_display_id, capture_width, capture_height, target_fps);
 }
 
 bool SCKCapturer::init(uint32_t display_index) {
-    has_display_index_ = true;
-    display_index_ = display_index;
-    has_display_id_ = false;
+    return configure(false, display_index, 0, 0, 60);
+}
 
-    __block bool success = false;
-    __block uint32_t cap_w = 0, cap_h = 0;
-    __block SCDisplay* chosen_display = nil;
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-    [SCShareableContent getShareableContentWithCompletionHandler:
-        ^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-            if (error || !content) {
-                fprintf(stderr, "[sck] getShareableContent failed: %s\n",
-                        error ? [[error localizedDescription] UTF8String]
-                              : "nil content");
-                dispatch_semaphore_signal(sem);
-                return;
+bool SCKCapturer::configure(bool by_id, uint32_t display, uint32_t width,
+                            uint32_t height, uint32_t fps) {
+    if (!fps || fps > INT32_MAX / 10) return false;
+    stop();
+    // Discovery may complete after timeout. Only block-owned state is touched.
+    __block SCDisplay* selected = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+        onScreenWindowsOnly:YES completionHandler:^(SCShareableContent* content, NSError* error) {
+            if (error) {
+                fprintf(stderr, "[sck] discovery failed: %s\n", error.localizedDescription.UTF8String);
+            } else if (by_id) {
+                for (SCDisplay* candidate in content.displays) {
+                    if (candidate.displayID == display) {
+                        selected = candidate;
+                        break;
+                    }
+                }
+            } else if (display < content.displays.count) {
+                selected = content.displays[display];
             }
-
-            NSArray<SCDisplay*>* displays = content.displays;
-            if (display_index >= displays.count) {
-                fprintf(stderr, "[sck] display index %u out of range "
-                        "(have %lu displays)\n",
-                        display_index, (unsigned long)displays.count);
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-
-            chosen_display = displays[display_index];
-            cap_w = (uint32_t)chosen_display.width;
-            cap_h = (uint32_t)chosen_display.height;
-
-            fprintf(stderr, "[sck] display %u: %ux%u\n",
-                    display_index, cap_w, cap_h);
-
-            success = true;
-            dispatch_semaphore_signal(sem);
+            dispatch_semaphore_signal(done);
         }];
-
-    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC);
-    if (dispatch_semaphore_wait(sem, timeout) != 0) {
-        fprintf(stderr, "[sck] getShareableContent timed out (10s) — permission denied?\n");
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC))
+        || !selected) {
+        fprintf(stderr, "[sck] display %u unavailable (%s)\n", display, by_id ? "ID" : "index");
         return false;
     }
 
-    if (!success) return false;
+    // Pin the resolved ID on restart even if macOS reorders the displays.
+    display_id_ = selected.displayID;
+    configured_capture_width_ = width;
+    configured_capture_height_ = height;
+    configured_target_fps_ = fps;
+    width_ = width ? width : selected.width;
+    height_ = height ? height : selected.height;
 
-    width_  = cap_w;
-    height_ = cap_h;
-
-    // Create the filter (capture just this display, no apps excluded).
-    SCContentFilter* filter = nil;
-    if (@available(macOS 13.0, *)) {
-        filter = [[SCContentFilter alloc] initWithDisplay:chosen_display
-                                    excludingApplications:@[]
-                                         exceptingWindows:@[]];
-    }
-    if (!filter) {
-        filter = [[SCContentFilter alloc] initWithDisplay:chosen_display
-                                         excludingWindows:@[]];
-    }
-
-    // Configure the stream.
-    SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
-    config.width  = cap_w;
-    config.height = cap_h;
-    config.minimumFrameInterval = CMTimeMake(1, 60);  // 60 fps
-    // The pipeline still keeps only the freshest frame. A deeper SCK queue gives
-    // macOS enough recyclable buffers when VT and idle resend briefly retain one.
-    config.queueDepth = 8;
-    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:selected
+                                              excludingApplications:@[] exceptingWindows:@[]];
+    SCStreamConfiguration* config = [SCStreamConfiguration new];
+    config.width = width_;
+    config.height = height_;
     config.showsCursor = YES;
-
-    // Create and attach the output delegate.
-    delegate_ = [[SCKCapturerDelegate alloc] init];
+    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    config.colorSpaceName = kCGColorSpaceITUR_709;
+    if (@available(macOS 14.0, *)) {
+        config.captureResolution = SCCaptureResolutionBest;
+        config.preservesAspectRatio = YES;
+    }
+    // The virtual display runs at least at 120 Hz. Leave 10% between
+    // compositor ticks and the SCK limiter so clock jitter cannot skip a tick.
+    const uint32_t refresh = std::max(120u, fps);
+    config.minimumFrameInterval = CMTimeMake(9, 10 * refresh);
+    config.queueDepth = 8; // recyclable surfaces, independent of encode backlog
+    delegate_ = [SCKCapturerDelegate new];
     delegate_.owner = this;
-
-    // Create the stream.
-    stream_ = [[SCStream alloc] initWithFilter:filter
-                                 configuration:config
-                                      delegate:delegate_];
-
-    NSError* addErr = nil;
-    [stream_ addStreamOutput:delegate_
-                        type:SCStreamOutputTypeScreen
-              sampleHandlerQueue:sck_output_queue()
-                       error:&addErr];
-    if (addErr) {
-        fprintf(stderr, "[sck] addStreamOutput failed: %s\n",
-                [[addErr localizedDescription] UTF8String]);
+    stream_ = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate_];
+    NSError* error = nil;
+    if (![stream_ addStreamOutput:delegate_ type:SCStreamOutputTypeScreen
+              sampleHandlerQueue:sck_output_queue() error:&error]) {
+        fprintf(stderr, "[sck] cannot attach output: %s\n",
+                error ? error.localizedDescription.UTF8String : "no stream");
+        stop();
         return false;
     }
-
-    fprintf(stderr, "[sck] initialized for display %u (%ux%u)\n",
-            display_index, cap_w, cap_h);
+    fprintf(stderr, "[sck] display=%u %ux%u NV12 target=%u interval=%.3fms depth=%ld\n",
+            display_id_, width_, height_, fps, CMTimeGetSeconds(config.minimumFrameInterval)*1000,
+            (long)config.queueDepth);
     return true;
 }
 
 bool SCKCapturer::start(std::function<void(const CapturedFrame&)> on_frame) {
+    if (!stream_ || !on_frame || running_.load()) return false;
     on_frame_ = std::move(on_frame);
+    if (configured_target_fps_ >= 120) {
+        delegate_.activity = [NSProcessInfo.processInfo beginActivityWithOptions:
+            NSActivityLatencyCritical | NSActivityUserInitiatedAllowingIdleSystemSleep
+            reason:@"Streaming a high-refresh display"];
+    }
     running_.store(true);
 
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -502,42 +303,22 @@ bool SCKCapturer::start(std::function<void(const CapturedFrame&)> on_frame) {
     dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC);
     if (dispatch_semaphore_wait(sem, timeout) != 0) {
         fprintf(stderr, "[sck] startCapture timed out (10s)\n");
+        stop();
         return false;
     }
 
-    if (ok) {
-        fprintf(stderr, "[sck] capture started\n");
+    if (!ok || !running_.load()) {
+        stop();
+        return false;
     }
-    return ok;
+    fprintf(stderr, "[sck] capture started\n");
+    return true;
 }
 
 bool SCKCapturer::restart(std::function<void(const CapturedFrame&)> on_frame) {
-    fprintf(stderr, "[sck] restarting capture\n");
-    fflush(stderr);
-
-    stop();
-
-    bool initialized = false;
-    if (has_display_id_) {
-        initialized = init_with_display_id(display_id_,
-                                           configured_capture_width_,
-                                           configured_capture_height_,
-                                           configured_target_fps_);
-    } else if (has_display_index_) {
-        initialized = init(display_index_);
-    }
-
-    if (!initialized) {
-        fprintf(stderr, "[sck] restart failed: capture init failed\n");
-        return false;
-    }
-
-    if (!start(std::move(on_frame))) {
-        fprintf(stderr, "[sck] restart failed: startCapture failed\n");
-        return false;
-    }
-
-    return true;
+    return display_id_ && init_with_display_id(display_id_, configured_capture_width_,
+                                               configured_capture_height_, configured_target_fps_)
+        && start(std::move(on_frame));
 }
 
 void SCKCapturer::set_error_callback(std::function<void(const char*)> on_error) {
@@ -545,30 +326,29 @@ void SCKCapturer::set_error_callback(std::function<void(const char*)> on_error) 
 }
 
 void SCKCapturer::stop() {
-    bool was_running = running_.exchange(false);
-    on_frame_ = nullptr;
-
-    if (stream_) {
-        if (was_running) {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-            [stream_ stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
-                if (error) {
-                    fprintf(stderr, "[sck] stopCapture error: %s\n",
-                            [[error localizedDescription] UTF8String]);
-                }
-                dispatch_semaphore_signal(sem);
-            }];
-
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-        }
-
-        delegate_.owner = nullptr;
-        stream_   = nil;
-        delegate_ = nil;
-
-        fprintf(stderr, "[sck] capture stopped\n");
+    const bool active = running_.exchange(false);
+    if (!delegate_) return;
+    // Drain outstanding deliveries before destroying the callback. A late
+    // error or sample retains only the detached delegate, never the pipeline.
+    SCKCapturerDelegate* output = delegate_;
+    dispatch_sync(sck_output_queue(), ^{ output.owner = nullptr; });
+    if (output.activity) {
+        [NSProcessInfo.processInfo endActivity:output.activity];
+        output.activity = nil;
     }
+    on_frame_ = nullptr;
+    if (active) {
+        dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+        [stream_ stopCaptureWithCompletionHandler:^(NSError* error) {
+            if (error) fprintf(stderr, "[sck] stop: %s\n", error.localizedDescription.UTF8String);
+            dispatch_semaphore_signal(stopped);
+        }];
+        if (dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC))) {
+            fprintf(stderr, "[sck] stop completion timed out\n");
+        }
+    }
+    stream_ = nil;
+    delegate_ = nil;
 }
 
 } // namespace droidscreen

@@ -21,34 +21,14 @@ extern "C" {
 #endif
 
 /*
- * Render mode controls how decoded frames are presented to the surface.
- */
-typedef enum {
-    RENDER_MODE_LOWEST_LATENCY = 0,  /* render ASAP — minimum latency */
-    RENDER_MODE_SMOOTH         = 1,  /* VSync-aligned (future) */
-} DecoderRenderMode;
-
-/*
  * Callback invoked when the decoder has work to do (input or output ready).
  * Used to wake the decode thread from its wait instead of polling.
  */
 typedef void (*decoder_wakeup_fn)(void *userdata);
 
-/*
- * Called for every output buffer the decoder releases, in release order:
- * rendered = true for the one sent to the surface, false for older outputs
- * dropped by the render-queue-depth=1 policy. Sync mode: output thread.
- * Async mode: decode thread.
- */
-typedef void (*decoder_released_fn)(void *userdata, int64_t pts_us, bool rendered);
-
-/*
- * MediaCodec onFrameRendered (API 33): the frame with this PTS reached the
- * display at system_nano (CLOCK_MONOTONIC). Fired on an NDK internal thread;
- * can be batched, delayed or missing for some frames.
- */
-typedef void (*decoder_frame_rendered_fn)(void *userdata, int64_t pts_us,
-                                          int64_t system_nano);
+// Reserve the SurfaceTexture slot before release. Zero means discard.
+// A rejected release cancels its reservation with submit=false.
+typedef int64_t (*decoder_output_fn)(int64_t pts_us, bool submit);
 
 typedef struct DecoderContext DecoderContext;
 
@@ -77,19 +57,7 @@ DecoderContext* decoder_create(ANativeWindow *window,
  */
 void decoder_set_wakeup(DecoderContext *ctx, decoder_wakeup_fn fn, void *userdata);
 
-/*
- * Output observers. Must be called BEFORE decoder_configure.
- */
-void decoder_set_output_callbacks(DecoderContext *ctx,
-                                  decoder_released_fn released_fn,
-                                  decoder_frame_rendered_fn frame_rendered_fn,
-                                  void *userdata);
-
-/*
- * Set the render mode (default: RENDER_MODE_LOWEST_LATENCY).
- * Must be called before decoder_configure or between sessions.
- */
-void decoder_set_render_mode(DecoderContext *ctx, DecoderRenderMode mode);
+void decoder_set_output(DecoderContext *ctx, decoder_output_fn output);
 
 /*
  * Configure and start the codec for the given resolution. Async callbacks
@@ -128,8 +96,8 @@ int32_t decoder_pop_input(DecoderContext *ctx);
 
 /*
  * Async mode only: drain the output queue filled by the callbacks.
- * Render queue depth = 1: every output but the newest is released without
- * rendering, the newest is rendered. Returns 1 if a frame was rendered.
+ * Offer only the latest output to the front buffer. Returns 1 when the
+ * queue was drained, even if the texture slot was busy.
  * Sync mode returns 0 (the output thread owns the outputs).
  */
 int decoder_drain(DecoderContext *ctx);

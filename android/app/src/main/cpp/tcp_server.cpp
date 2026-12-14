@@ -3,6 +3,7 @@
  */
 
 #include "tcp_server.h"
+#include "session_log.h"
 
 #include <android/log.h>
 #include <errno.h>
@@ -75,9 +76,15 @@ int tcp_server_accept(int server_fd, int *is_loopback) {
     if (is_loopback) *is_loopback = loopback;
     char ip[INET_ADDRSTRLEN] = {0};
     inet_ntop(AF_INET, &client_addr.sin_addr, ip, sizeof(ip));
-    LOGI("tcp_server_accept: client %s connected (%s), fd=%d",
-         ip, loopback ? "usb" : "wifi", client_fd);
+    session_log("desktop %s connected (%s), fd=%d", ip, loopback ? "usb" : "wifi", client_fd);
     return client_fd;
+}
+
+/* Why the last tcp_recv_exact() on this thread failed (only the recv thread reads). */
+static thread_local char g_recv_error[160] = "";
+
+const char *tcp_last_recv_error(void) {
+    return g_recv_error;
 }
 
 int tcp_recv_exact(int fd, uint8_t *buf, size_t len) {
@@ -86,13 +93,21 @@ int tcp_recv_exact(int fd, uint8_t *buf, size_t len) {
         ssize_t n = recv(fd, buf + received, len - received, 0);
         if (n <= 0) {
             if (n == 0) {
-                /* Connection closed */
+                snprintf(g_recv_error, sizeof(g_recv_error),
+                         "desktop closed the connection (FIN)");
                 return -1;
             }
             if (errno == EINTR) {
                 continue;
             }
-            LOGE("tcp_recv_exact: recv() error: %s", strerror(errno));
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                snprintf(g_recv_error, sizeof(g_recv_error),
+                         "nothing received within the receive timeout (desktop gone)");
+                LOGE("tcp_recv_exact: %s", g_recv_error);
+                return -1;
+            }
+            snprintf(g_recv_error, sizeof(g_recv_error), "recv(): %s", strerror(errno));
+            LOGE("tcp_recv_exact: %s", g_recv_error);
             return -1;
         }
         received += (size_t)n;
@@ -109,7 +124,7 @@ int tcp_send_all(int fd, const uint8_t *buf, size_t len) {
             if (errno == EINTR) {
                 continue;
             }
-            LOGE("tcp_send_all: send() error: %s", strerror(errno));
+            session_log("send failed: %s; dropping the connection", strerror(errno));
             /* A failed or timed-out send may have left a partial message on
              * the wire, so the framing is broken: drop the connection (the
              * recv thread sees it and the desktop reconnects). */

@@ -21,6 +21,9 @@ enum SpeedTestState: Equatable {
 final class UIModel: ObservableObject {
     weak var host: DSUIHost?
 
+    @Published var lowLatencyWifi = false
+    @Published var wifiApproval = false
+    @Published var wifiLatencyStatus = "Off"
     @Published var phase = "idle"            // idle | connecting | streaming
     @Published var detail = "Not connected"
     @Published var transport: String?        // wifi | usb
@@ -76,6 +79,9 @@ final class UIModel: ObservableObject {
             history.removeAll()
             latencyMs = nil
         }
+        lowLatencyWifi = state["lowLatencyWifi"] as? Bool ?? false
+        wifiApproval = state["wifiApproval"] as? Bool ?? false
+        wifiLatencyStatus = state["wifiLatencyStatus"] as? String ?? "Off"
         phase = newPhase
         detail = state["detail"] as? String ?? ""
         transport = state["transport"] as? String

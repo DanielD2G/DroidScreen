@@ -1,23 +1,12 @@
-/*
- * DroidScreen macOS - VideoToolbox HEVC encoder (optimized)
- *
- * Key optimizations vs naive implementation:
- *   1. EnableLowLatencyRateControl — uses Apple's dedicated low-latency path
- *   2. RequireHardwareAcceleratedVideoEncoder — forces Media Engine, no software
- *   3. Main profile — good balance of speed and compression
- *   4. ASYNC callbacks — NO CompleteFrames per frame (was 13-24ms bottleneck!)
- *   5. PrioritizeEncodingSpeedOverQuality — max speed
- *   6. NV12 pixel format hint — avoids internal BGRA→YUV conversion
- *
- * AVCC→Annex B conversion in output callback (async thread).
- */
-
+// Hardware H.264 / HEVC with asynchronous NV12 input and Annex B output.
 #import "vt_encoder.h"
+#include "annex_b.h"
 
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -27,67 +16,18 @@ namespace droidscreen {
 
 static const uint8_t kAnnexBStartCode[4] = {0x00, 0x00, 0x00, 0x01};
 
+// The Media Engine timeline controls its work budget. Wire timestamps always
+// use actual capture time, including after a pause or a dropped frame.
+#if defined(__arm64__)
+static constexpr int kClockScale = 2;
+#else
+static constexpr int kClockScale = 1;
+#endif
+
 struct VTEncodeContext {
+    int64_t capture_us;
     std::function<void(const EncodedPacket&)> on_packet;
 };
-
-static bool sample_contains_keyframe_nal(CMSampleBufferRef sample_buf,
-                                         ds_codec_t codec,
-                                         bool* parsed) {
-    if (parsed) *parsed = false;
-
-    CMBlockBufferRef block_buf = CMSampleBufferGetDataBuffer(sample_buf);
-    if (!block_buf) return false;
-
-    size_t total_len = 0;
-    char* data_ptr = nullptr;
-    if (CMBlockBufferGetDataPointer(block_buf, 0, nullptr, &total_len,
-                                     &data_ptr) != noErr ||
-            !data_ptr || total_len == 0) {
-        return false;
-    }
-
-    bool saw_video_nal = false;
-    size_t offset = 0;
-    while (offset + 4 <= total_len) {
-        uint32_t nal_len =
-            (static_cast<uint32_t>((uint8_t)data_ptr[offset])     << 24) |
-            (static_cast<uint32_t>((uint8_t)data_ptr[offset + 1]) << 16) |
-            (static_cast<uint32_t>((uint8_t)data_ptr[offset + 2]) <<  8) |
-            (static_cast<uint32_t>((uint8_t)data_ptr[offset + 3]));
-        if (nal_len == 0 || offset + 4 + nal_len > total_len) {
-            break;
-        }
-
-        const uint8_t* nal = (const uint8_t*)data_ptr + offset + 4;
-        if (codec == DS_CODEC_HEVC) {
-            if (nal_len >= 2) {
-                uint8_t nal_type = (uint8_t)((nal[0] >> 1) & 0x3F);
-                if (nal_type <= 31) {
-                    saw_video_nal = true;
-                }
-                if (nal_type == 19 || nal_type == 20 || nal_type == 21) {
-                    if (parsed) *parsed = true;
-                    return true;
-                }
-            }
-        } else {
-            uint8_t nal_type = (uint8_t)(nal[0] & 0x1F);
-            if (nal_type == 1 || nal_type == 5) {
-                saw_video_nal = true;
-            }
-            if (nal_type == 5) {
-                if (parsed) *parsed = true;
-                return true;
-            }
-        }
-
-        offset += 4 + nal_len;
-    }
-
-    if (parsed) *parsed = saw_video_nal;
-    return false;
-}
 
 VTEncoder::VTEncoder() = default;
 
@@ -100,40 +40,35 @@ bool VTEncoder::init(uint32_t width, uint32_t height,
                      ds_codec_t codec) {
     width_  = width;
     height_ = height;
-    fps_    = fps;
+    if (!width || !height || !fps || fps > INT32_MAX / kClockScale ||
+        !bitrate_kbps || bitrate_kbps > INT32_MAX / (1000 * kClockScale)) return false;
+    session_hz_ = fps * kClockScale;
+    frame_index_ = 0;
     codec_  = codec;
     CMVideoCodecType vt_codec =
         (codec_ == DS_CODEC_HEVC) ? kCMVideoCodecType_HEVC
                                   : kCMVideoCodecType_H264;
 
-    // ---- Encoder specification: force HW + low-latency mode ----
-    const void* spec_keys[] = {
-        kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
-        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
-        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+    // Standard hardware rate control allows adjacent frames to overlap.
+    NSDictionary* spec = @{
+        (__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES
     };
-    const void* spec_vals[] = {
-        kCFBooleanTrue,
-        kCFBooleanTrue,
-        kCFBooleanTrue,
+    NSDictionary* source = @{
+        (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:
+            @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
     };
-    CFDictionaryRef encoder_spec = CFDictionaryCreate(
-        kCFAllocatorDefault, spec_keys, spec_vals, 3,
-        &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks);
-
     OSStatus status = VTCompressionSessionCreate(
         kCFAllocatorDefault,
         (int32_t)width, (int32_t)height,
         vt_codec,
-        encoder_spec,
-        nullptr,   // sourceImageBufferAttributes
+        (__bridge CFDictionaryRef)spec,
+        (__bridge CFDictionaryRef)source,
         nullptr,   // compressedDataAllocator
         &VTEncoder::output_callback,
         this,
         &session_);
 
-    CFRelease(encoder_spec);
 
     if (status != noErr || !session_) {
         fprintf(stderr, "[vt] VTCompressionSessionCreate failed: %d\n",
@@ -182,20 +117,31 @@ bool VTEncoder::init(uint32_t width, uint32_t height,
     VTSessionSetProperty(session_,
         kVTCompressionPropertyKey_AllowTemporalCompression, kCFBooleanTrue);
 
-    // Zero frame delay — emit output as soon as possible.
-    int zero_val = 0;
-    CFNumberRef zero_num = CFNumberCreate(kCFAllocatorDefault,
-                                           kCFNumberIntType, &zero_val);
-    VTSessionSetProperty(session_,
-        kVTCompressionPropertyKey_MaxFrameDelayCount, zero_num);
-    CFRelease(zero_num);
+    // Keep references short and signal the same SDR matrix used by SCK.
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_EnableLTR, kCFBooleanFalse);
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ColorPrimaries,
+                         kCVImageBufferColorPrimaries_ITU_R_709_2);
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_TransferFunction,
+                         kCVImageBufferTransferFunction_ITU_R_709_2);
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_YCbCrMatrix,
+                         kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+
+    // Zero forces EncodeFrame to block until its own frame completes.
+    // Allow exactly one prior input while submitting its successor.
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxFrameDelayCount,
+                         (__bridge CFNumberRef)@1);
 
     // Prioritize speed over quality (may not be supported on all devices).
     VTSessionSetProperty(session_,
         CFSTR("PrioritizeEncodingSpeedOverQuality"), kCFBooleanTrue);
 
+    // Avoid spending the full Wi-Fi budget on nearly lossless static areas.
+    OSStatus qp = VTSessionSetProperty(session_, kVTCompressionPropertyKey_MinAllowedFrameQP,
+                                       (__bridge CFNumberRef)@16);
+    if (qp != noErr) fprintf(stderr, "[vt] MinAllowedFrameQP: %d\n", (int)qp);
+
     // Target bitrate.
-    int32_t bitrate_bps = (int32_t)(bitrate_kbps * 1000);
+    int32_t bitrate_bps = (int32_t)(bitrate_kbps * 1000 * kClockScale);
     CFNumberRef br = CFNumberCreate(kCFAllocatorDefault,
                                      kCFNumberSInt32Type, &bitrate_bps);
     VTSessionSetProperty(session_,
@@ -205,7 +151,12 @@ bool VTEncoder::init(uint32_t width, uint32_t height,
     apply_data_rate_limits(bitrate_bps);
 
     // Expected frame rate hint.
-    int32_t fps_val = (int32_t)fps;
+    int32_t fps_val = session_hz_;
+    if (codec_ == DS_CODEC_H264) {
+        // AVC level 5.2, in 16x16 macroblocks per second.
+        const int64_t blocks = ((width + 15LL) / 16) * ((height + 15LL) / 16);
+        fps_val = std::min<int32_t>(fps_val, std::max<int64_t>(1, 2073600 / blocks));
+    }
     CFNumberRef fr = CFNumberCreate(kCFAllocatorDefault,
                                      kCFNumberSInt32Type, &fps_val);
     VTSessionSetProperty(session_,
@@ -249,21 +200,24 @@ bool VTEncoder::init(uint32_t width, uint32_t height,
                 (int)kf_status, (int)kfd_status);
     }
     if (gop_status != noErr) {
-        // The low-latency HW encoder rejects AllowOpenGOP (-12900): it uses
-        // no B-frames, so there is no open GOP to turn off.
         fprintf(stderr, "[vt] AllowOpenGOP not supported by this encoder (%d); fine without B-frames\n",
                 (int)gop_status);
     }
 
-    VTCompressionSessionPrepareToEncodeFrames(session_);
+    status = VTCompressionSessionPrepareToEncodeFrames(session_);
+    if (status != noErr) {
+        fprintf(stderr, "[vt] prepare failed: %d\n", (int)status);
+        shutdown();
+        return false;
+    }
 
     config_sent_ = false;
     // The first frame of every session is a keyframe (with parameter sets).
     keyframe_pending_.store(true);
 
     fprintf(stderr, "[vt] encoder initialized: %ux%u@%u, %u kbps "
-            "(low-latency, HW, codec=%s)\n",
-            width, height, fps, bitrate_kbps,
+            "(HW, clock=%d, expected=%d, codec=%s)\n",
+            width, height, fps, bitrate_kbps, session_hz_, fps_val,
             codec_ == DS_CODEC_HEVC ? "hevc-main" : "h264-baseline");
     return true;
 }
@@ -275,9 +229,9 @@ bool VTEncoder::encode(void* native_frame, int64_t timestamp_us,
     CVPixelBufferRef pixel_buf = static_cast<CVPixelBufferRef>(native_frame);
     if (!pixel_buf) return false;
 
-    auto* ctx = new VTEncodeContext{std::move(on_packet)};
+    auto* ctx = new VTEncodeContext{timestamp_us, std::move(on_packet)};
 
-    CMTime pts = CMTimeMake(timestamp_us, 1000000);
+    CMTime pts = CMTimeMake(frame_index_++, session_hz_);
 
     // Force keyframe if requested.
     CFDictionaryRef frame_props = nullptr;
@@ -308,10 +262,6 @@ bool VTEncoder::encode(void* native_frame, int64_t timestamp_us,
         return false;
     }
 
-    // NO CompleteFrames here! The output callback fires asynchronously.
-    // With MaxFrameDelayCount=0 and low-latency mode, the callback fires
-    // almost immediately on the VT internal thread.
-
     return true;
 }
 
@@ -323,57 +273,35 @@ void VTEncoder::output_callback(void* refcon,
     std::unique_ptr<VTEncodeContext> ctx(
         static_cast<VTEncodeContext*>(source_frame_refcon));
 
-    if (status != noErr || !sample_buf) {
-        if (status != noErr) {
-            fprintf(stderr, "[vt] output callback error: %d\n", (int)status);
-        }
+    auto* self = static_cast<VTEncoder*>(refcon);
+    if (status != noErr || !sample_buf || !ctx || !ctx->on_packet) {
+        fprintf(stderr, "[vt] output unavailable: %d\n", (int)status);
+        self->keyframe_pending_.store(true);
         return;
     }
 
-    VTEncoder* self = static_cast<VTEncoder*>(refcon);
-
-    bool parsed_keyframe_nal = false;
-    bool is_keyframe =
-        sample_contains_keyframe_nal(sample_buf, self->codec_,
-                                     &parsed_keyframe_nal);
-
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(
-        sample_buf, false);
-    if (!parsed_keyframe_nal && attachments && CFArrayGetCount(attachments) > 0) {
-        CFDictionaryRef dict =
-            (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-        CFBooleanRef not_sync = (CFBooleanRef)CFDictionaryGetValue(
-            dict, kCMSampleAttachmentKey_NotSync);
-        if (not_sync) {
-            is_keyframe = !CFBooleanGetValue(not_sync);
-        }
+    // Keep config and picture together even when two submissions overlap.
+    std::lock_guard<std::mutex> lock(self->encode_mutex_);
+    auto& bytes = self->annex_b_buf_;
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buf);
+    bytes.resize(block ? CMBlockBufferGetDataLength(block) : 0);
+    bool key = false;
+    if (bytes.empty() ||
+        CMBlockBufferCopyDataBytes(block, 0, bytes.size(), bytes.data()) != noErr ||
+        !convert_access_unit(bytes, self->codec_ == DS_CODEC_HEVC, key)) {
+        fprintf(stderr, "[vt] invalid access unit\n");
+        self->keyframe_pending_.store(true);
+        return;
     }
-
-    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample_buf);
-    int64_t timestamp_us = (int64_t)(CMTimeGetSeconds(pts) * 1e6);
-
-    bool emit_config = is_keyframe;
-    {
-        std::lock_guard<std::mutex> lock(self->encode_mutex_);
-        if (!self->config_sent_) emit_config = true;
-    }
-    if (emit_config) {
-        CMFormatDescriptionRef fmt =
-            CMSampleBufferGetFormatDescription(sample_buf);
-        bool config_ok = fmt && ctx && ctx->on_packet &&
-                         self->emit_config(fmt, timestamp_us, ctx->on_packet);
-        if (!config_ok) {
-            // The decoder couldn't use this frame without its parameter sets;
-            // drop it (emit_config re-armed a keyframe for the next frame).
+    if (key || !self->config_sent_) {
+        auto fmt = CMSampleBufferGetFormatDescription(sample_buf);
+        if (!key || !fmt || !self->emit_config(fmt, ctx->capture_us, ctx->on_packet)) {
+            self->keyframe_pending_.store(true);
             return;
         }
-        std::lock_guard<std::mutex> lock(self->encode_mutex_);
         self->config_sent_ = true;
     }
-
-    if (ctx && ctx->on_packet) {
-        self->emit_frame(sample_buf, is_keyframe, ctx->on_packet);
-    }
+    ctx->on_packet({bytes.data(), bytes.size(), key, false, ctx->capture_us});
 }
 
 bool VTEncoder::emit_config(CMFormatDescriptionRef fmt,
@@ -422,58 +350,10 @@ bool VTEncoder::emit_config(CMFormatDescriptionRef fmt,
     return true;
 }
 
-void VTEncoder::emit_frame(
-    CMSampleBufferRef sample_buf, bool is_keyframe,
-    const std::function<void(const EncodedPacket&)>& on_packet) {
-    CMBlockBufferRef block_buf = CMSampleBufferGetDataBuffer(sample_buf);
-    if (!block_buf) return;
-
-    size_t total_len = 0;
-    char* data_ptr = nullptr;
-    if (CMBlockBufferGetDataPointer(block_buf, 0, nullptr, &total_len,
-                                     &data_ptr) != noErr
-        || !data_ptr || total_len == 0) {
-        return;
-    }
-
-    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample_buf);
-    int64_t timestamp_us = (int64_t)(CMTimeGetSeconds(pts) * 1e6);
-
-    // AVCC → Annex B: replace 4-byte length prefixes with start codes.
-    // Pre-allocated buffer avoids per-frame heap allocation.
-    std::lock_guard<std::mutex> lock(encode_mutex_);
-    annex_b_buf_.resize(total_len);
-    memcpy(annex_b_buf_.data(), data_ptr, total_len);
-
-    size_t offset = 0;
-    while (offset + 4 <= total_len) {
-        uint32_t nal_len =
-            (static_cast<uint32_t>((uint8_t)annex_b_buf_[offset])     << 24) |
-            (static_cast<uint32_t>((uint8_t)annex_b_buf_[offset + 1]) << 16) |
-            (static_cast<uint32_t>((uint8_t)annex_b_buf_[offset + 2]) <<  8) |
-            (static_cast<uint32_t>((uint8_t)annex_b_buf_[offset + 3]));
-
-        annex_b_buf_[offset]     = 0x00;
-        annex_b_buf_[offset + 1] = 0x00;
-        annex_b_buf_[offset + 2] = 0x00;
-        annex_b_buf_[offset + 3] = 0x01;
-
-        offset += 4 + nal_len;
-    }
-
-    EncodedPacket pkt;
-    pkt.data         = annex_b_buf_.data();
-    pkt.size         = annex_b_buf_.size();
-    pkt.is_keyframe  = is_keyframe;
-    pkt.is_config    = false;
-    pkt.timestamp_us = timestamp_us;
-    on_packet(pkt);
-}
-
 bool VTEncoder::set_bitrate(uint32_t bitrate_kbps) {
-    if (!session_) return false;
+    if (!session_ || !bitrate_kbps || bitrate_kbps > INT32_MAX / (1000 * kClockScale)) return false;
 
-    int32_t bitrate_bps = (int32_t)(bitrate_kbps * 1000);
+    int32_t bitrate_bps = (int32_t)(bitrate_kbps * 1000 * kClockScale);
     CFNumberRef br = CFNumberCreate(kCFAllocatorDefault,
                                      kCFNumberSInt32Type, &bitrate_bps);
     OSStatus status = VTSessionSetProperty(session_,
@@ -488,10 +368,9 @@ bool VTEncoder::set_bitrate(uint32_t bitrate_kbps) {
 }
 
 void VTEncoder::apply_data_rate_limits(int32_t bitrate_bps) {
-    // Allow a 1.5x burst over a tight 100 ms window. A short window keeps the
-    // encoder from front-loading large frames and then going silent.
-    int64_t byte_limit = (int64_t)(bitrate_bps * 1.5 * 0.1 / 8);
-    double duration_s = 0.1;
+    // 100 ms of real video spans 100 / kClockScale ms on the VT timeline.
+    int64_t byte_limit = (int64_t)(bitrate_bps * 1.5 * 0.1 / (8 * kClockScale));
+    double duration_s = 0.1 / kClockScale;
     CFNumberRef limit_bytes = CFNumberCreate(kCFAllocatorDefault,
         kCFNumberSInt64Type, &byte_limit);
     CFNumberRef limit_dur = CFNumberCreate(kCFAllocatorDefault,

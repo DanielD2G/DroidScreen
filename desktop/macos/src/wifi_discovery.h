@@ -23,6 +23,7 @@ struct WifiTablet {
     std::string id;             ///< Stable tablet id (hex), used to remember pairing.
     uint32_t    width = 0;      ///< Native panel size, landscape.
     uint32_t    height = 0;
+    uint32_t    dpi100 = 0;     ///< Physical panel DPI in hundredths.
     uint32_t    protocol_version = 0;
 };
 

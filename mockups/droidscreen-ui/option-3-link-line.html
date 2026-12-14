@@ -1,0 +1,945 @@
+<!doctype html>
+<!--
+  Option 3 — "Link Line"
+  Idea: the connection is the hero and the logo. Laptop + landscape tablet outlines joined by one signal-yellow cable.
+  Tokens: ink #0F1115, surface #171A20, raised #1F232B, line #2A2F39,
+          text #F3F1EA / #A8ABB3 / #6C707A, cable #F2D13A (brand: link, primary buttons with ink text, active states),
+          live #5BD68A, warn #F2994A, error #EB5757. Canvas (page background, outside boards) warm neutral #D8D5CC.
+  Fonts: UI = Instrument Sans 400/500/600; figures = IBM Plex Mono 400/500 (tabular).
+  Scale: 11/13/15/18/24/40/72. Radii: 14 cards, 10 controls, 999 pills. 1px #2A2F39 borders instead of shadows; no blur anywhere.
+  Link mark: Wi-Fi = cable with 3 small gaps + Wi-Fi glyph; USB = solid cable + USB glyph; always paired with a text label.
+  Icons: Phosphor regular (MIT), via Iconify, inlined as an SVG sprite with currentColor.
+  Motion: only on the pairing screen (pulse dots travelling the cable, waiting dot); disabled under prefers-reduced-motion.
+  Notes / deviations:
+   - Board 1 shows a cropped right end of the menu bar (status items) so the popover can sit on the left of row 1.
+   - Resolution uses a macOS pop-up button instead of a 4-way segmented control (the 4 labels do not fit 720pt wide).
+   - Approval card adds a "Connection request" eyebrow above the title; the title is split over two lines so the Mac name is the largest text.
+   - The canvas around the boards is a warm light neutral so the ink boards and the yellow cable read at a glance.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DroidScreen — Option 3: Link Line</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --ink:#0F1115; --surface:#171A20; --raised:#1F232B; --line:#2A2F39; --line-2:#363C48;
+  --text:#F3F1EA; --text-2:#A8ABB3; --text-3:#6C707A;
+  --cable:#F2D13A; --cable-ink:#0F1115; --cable-soft:rgba(242,209,58,.14);
+  --live:#5BD68A; --warn:#F2994A; --error:#EB5757; --error-soft:rgba(235,87,87,.12);
+  --canvas:#D8D5CC; --canvas-ink:#1A1C20; --canvas-2:#57595E;
+  --wall:#13161B; --wall-grid:rgba(243,241,234,.035);
+  --bezel:#1A1C21; --bezel-edge:#2C2F36;
+  --scrim:rgba(15,17,21,.72);
+  --tl-red:#EB5757; --tl-yellow:#F2C94C; --tl-green:#5BD68A;
+  /* streamed Mac desktop (content, not DroidScreen UI) */
+  --wp-1:#24343A; --wp-2:#3C4B42; --wp-3:#5C5A44;
+  --win:#1C1E23; --win-bar:#24272D; --win-side:#191B1F;
+  --code-kw:#E58BB0; --code-type:#7FC4D6; --code-str:#D9B26F; --code-num:#B9A3E3; --code-com:#6C707A; --code-fn:#9FD39A;
+  --term:#121417;
+  --f-ui:"Instrument Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-mono:"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --s-11:11px; --s-13:13px; --s-15:15px; --s-18:18px; --s-24:24px; --s-40:40px; --s-72:72px;
+  --r-card:14px; --r-ctl:10px; --r-pill:999px;
+  --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:20px; --sp-6:24px; --sp-8:32px; --sp-10:40px;
+  --ease:cubic-bezier(.22,1,.36,1);
+  --dash-wifi:22 4 22 4 22 4 22 100;
+  --dash-hero:22.75 3 22.75 3 22.75 3 22.75 100;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+body{background:var(--canvas);color:var(--canvas-ink);font-family:var(--f-ui);font-size:var(--s-15);line-height:1.45;overflow-x:hidden;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--cable);outline-offset:2px}
+.num,.mono{font-family:var(--f-mono);font-variant-numeric:tabular-nums}
+.ic{width:1em;height:1em;flex:none;fill:currentColor;display:inline-block;vertical-align:-.125em}
+
+/* page */
+.canvas{max-width:1440px;margin:0 auto;padding:var(--sp-10)}
+.page-head{display:flex;align-items:center;gap:var(--sp-6);margin-bottom:var(--sp-8);flex-wrap:wrap}
+.page-head .mark{width:96px;height:48px;color:var(--canvas-ink)}
+.page-head h1{font-size:var(--s-24);font-weight:600;letter-spacing:-.01em}
+.page-head p{color:var(--canvas-2);font-size:var(--s-15);max-width:62ch}
+.page-head .hint{margin-left:auto;font-family:var(--f-mono);font-size:var(--s-11);color:var(--canvas-2);border:1px solid rgba(26,28,32,.18);border-radius:var(--r-pill);padding:6px 12px}
+.row{margin-bottom:var(--sp-10)}
+.caption{font-family:var(--f-mono);font-size:var(--s-11);letter-spacing:.06em;text-transform:uppercase;color:var(--canvas-2);margin-bottom:var(--sp-3);display:flex;gap:var(--sp-2);align-items:center}
+.caption b{font-weight:500;color:var(--canvas-ink)}
+.scene .caption{color:var(--text-3)}
+.scene .caption b{color:var(--text-2)}
+
+/* fit-to-width boards */
+.fit{position:relative;width:100%;overflow:hidden}
+.fit-inner{position:absolute;left:0;top:0;transform-origin:0 0}
+
+/* row 1: Mac desktop scene */
+.scene{background:var(--wall);background-image:linear-gradient(var(--wall-grid) 1px,transparent 1px),linear-gradient(90deg,var(--wall-grid) 1px,transparent 1px);background-size:32px 32px;border-radius:var(--r-card);padding:var(--sp-8);display:flex;gap:var(--sp-10);flex-wrap:wrap;align-items:flex-start;color:var(--text)}
+.scene > .board-a{flex:0 1 400px;min-width:0}
+.scene > .board-b{flex:1 1 560px;max-width:760px;min-width:0;margin-left:auto}
+
+/* menu bar crop */
+.menubar{height:28px;display:flex;align-items:center;justify-content:flex-end;gap:14px;padding:0 12px;background:var(--surface);border:1px solid var(--line);border-radius:8px 8px 0 0;font-size:var(--s-13);color:var(--text)}
+.menubar .ic{font-size:15px;color:var(--text-2)}
+.mb-icon{position:relative;display:flex;align-items:center;gap:6px;height:22px;padding:0 6px;border-radius:5px;background:var(--raised)}
+.mb-icon svg{width:30px;height:15px}
+.mb-icon .dot{width:6px;height:6px;border-radius:50%;background:var(--live)}
+.mb-clock{font-family:var(--f-mono);font-size:12px;color:var(--text)}
+.mb-crop{position:relative;width:400px}
+.mb-crop::before{content:"";position:absolute;left:0;top:0;width:60px;height:28px;background:linear-gradient(90deg,var(--wall),transparent);z-index:1;border-radius:8px 0 0 0}
+
+/* link mark */
+.lm{display:block;overflow:visible}
+.lm .dev{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
+.lm .cab{stroke:var(--cable);stroke-width:2.2;stroke-linecap:butt;fill:none}
+[data-transport="wifi"] .cab.live, .cab.wifi{stroke-dasharray:var(--dash-wifi)}
+[data-transport="usb"] .cab.live{stroke-dasharray:none}
+[data-transport="wifi"] .t-usb, [data-transport="usb"] .t-wifi{display:none!important}
+
+/* popover */
+.popover{position:relative;width:340px;margin:10px 0 0 30px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-card);color:var(--text)}
+.popover::before{content:"";position:absolute;top:-7px;right:270px;width:12px;height:12px;background:var(--surface);border-left:1px solid var(--line);border-top:1px solid var(--line);transform:rotate(45deg)}
+.pop-head{display:flex;align-items:center;gap:var(--sp-3);padding:14px 16px 12px}
+.pop-head .mark{width:36px;height:18px;color:var(--text)}
+.pop-head h2{font-size:var(--s-15);font-weight:600;line-height:1.2}
+.pop-head .status{font-size:var(--s-13);color:var(--text-2);display:flex;align-items:center;gap:6px}
+.live-dot{width:7px;height:7px;border-radius:50%;background:var(--live);flex:none}
+.pill-live{margin-left:auto;font-family:var(--f-mono);font-size:var(--s-11);color:var(--live);border:1px solid var(--line);border-radius:var(--r-pill);padding:2px 8px;letter-spacing:.04em}
+
+.strip{height:44px;margin:0 12px;border-radius:var(--r-ctl);background:var(--ink);border:1px solid var(--line);display:flex;align-items:center;gap:8px;padding:0 12px}
+.strip .end{display:flex;align-items:center;gap:6px;font-size:var(--s-13);color:var(--text-2);flex:none}
+.strip .end .ic{font-size:18px;color:var(--text)}
+.strip .wire{position:relative;flex:1;min-width:0;height:34px;display:flex;align-items:flex-start;justify-content:center}
+.strip .wire > svg{position:absolute;left:0;right:0;bottom:6px;width:100%;height:6px}
+.strip .tag{position:relative;display:flex;align-items:center;gap:5px;padding:2px 0 0;font-family:var(--f-mono);font-size:var(--s-11);color:var(--cable);white-space:nowrap}
+.strip .tag .ic{font-size:13px}
+
+.conn{display:flex;align-items:center;gap:var(--sp-2);padding:10px 16px 4px;font-size:var(--s-13);color:var(--text-2)}
+.conn .addr{font-family:var(--f-mono);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.seg{display:inline-flex;background:var(--ink);border:1px solid var(--line);border-radius:var(--r-ctl);padding:2px;gap:2px}
+.seg button{white-space:nowrap;display:flex;align-items:center;justify-content:center;gap:6px;min-height:26px;padding:0 10px;border-radius:8px;font-size:var(--s-13);color:var(--text-2);transition:background .15s,color .15s}
+.seg button:hover{color:var(--text);background:var(--raised)}
+.seg button[aria-pressed="true"]{background:var(--cable);color:var(--cable-ink);font-weight:500}
+.seg button .ic{font-size:14px}
+.conn .seg{margin-left:auto;flex:none}
+.conn-2{padding-top:6px}
+.conn .seg button{padding:0 8px;font-size:12px}
+
+.stats{display:grid;grid-template-columns:repeat(3,1fr);margin:10px 12px 0;border:1px solid var(--line);border-radius:var(--r-ctl)}
+.stat{padding:10px 12px}
+.stat + .stat{border-left:1px solid var(--line)}
+.stat .k{font-size:var(--s-11);color:var(--text-3);letter-spacing:.04em;text-transform:uppercase}
+.stat .v{font-family:var(--f-mono);font-variant-numeric:tabular-nums;font-size:var(--s-18);font-weight:500;color:var(--text);line-height:1.3}
+.stat .v small{font-size:var(--s-11);color:var(--text-2);font-weight:400;margin-left:2px}
+.stat .sub{font-family:var(--f-mono);font-size:var(--s-11);color:var(--text-3)}
+.spark{margin:8px 12px 0;padding:8px 10px 6px;border:1px solid var(--line);border-radius:var(--r-ctl);display:grid;grid-template-columns:auto 1fr;gap:2px 10px;align-items:center}
+.spark .k{font-size:var(--s-11);color:var(--text-3);grid-column:1/-1;display:flex;justify-content:space-between}
+.spark .k span{font-family:var(--f-mono)}
+.spark svg{grid-column:1/-1;width:100%;height:34px;display:block}
+.spark .ln{fill:none;stroke:var(--text-2);stroke-width:1.25;vector-effect:non-scaling-stroke}
+.spark .grid{stroke:var(--line);stroke-width:1;stroke-dasharray:2 3;vector-effect:non-scaling-stroke}
+.display-line{display:flex;align-items:center;gap:8px;padding:10px 16px;font-size:var(--s-13);color:var(--text-2)}
+.display-line .ic{font-size:16px;color:var(--text-3)}
+.display-line .mono{font-size:12px;color:var(--text)}
+.sec-k{font-size:var(--s-11);color:var(--text-3);letter-spacing:.06em;text-transform:uppercase;padding:8px 16px 4px;border-top:1px solid var(--line)}
+.dev-list{list-style:none;padding:0 6px 6px}
+.dev-row{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:var(--r-ctl);transition:background .15s}
+.dev-row:hover{background:var(--raised)}
+.dev-row > .ic{font-size:20px;color:var(--text-2)}
+.dev-row .nm{font-size:var(--s-13);font-weight:500;color:var(--text)}
+.dev-row .meta{font-size:var(--s-11);color:var(--text-3);display:flex;align-items:center;gap:5px}
+.dev-row .meta.ok{color:var(--live)}
+.dev-row .r{margin-left:auto;display:flex;align-items:center}
+.dev-row .r .ic{font-size:16px;color:var(--cable)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:var(--r-ctl);font-weight:500;transition:background .15s,color .15s,border-color .15s}
+.btn-primary{background:var(--cable);color:var(--cable-ink)}
+.btn-primary:hover{background:#F7DC5C}
+.btn-ghost{border:1px solid var(--line-2);color:var(--text)}
+.btn-ghost:hover{background:var(--raised);border-color:var(--text-3)}
+.btn-sm{height:26px;padding:0 12px;font-size:var(--s-13)}
+.actions{border-top:1px solid var(--line);padding:6px}
+.act{display:flex;width:100%;align-items:center;gap:10px;padding:7px 10px;border-radius:var(--r-ctl);font-size:var(--s-13);color:var(--text);text-align:left;transition:background .15s}
+.act:hover{background:var(--raised)}
+.act .ic{font-size:16px;color:var(--text-2)}
+.act kbd{margin-left:auto;font-family:var(--f-mono);font-size:var(--s-11);color:var(--text-3)}
+.act.danger{color:var(--error)}
+.act.danger .ic{color:var(--error)}
+.act.danger:hover{background:var(--error-soft)}
+
+/* settings window */
+.win{width:720px;height:520px;background:var(--ink);border:1px solid var(--line);border-radius:12px;display:grid;grid-template-columns:184px 1fr;grid-template-rows:1fr;overflow:hidden;color:var(--text)}
+.side{background:var(--surface);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:2px}
+.tl{display:flex;gap:8px;padding:2px 6px 18px}
+.tl i{width:12px;height:12px;border-radius:50%;display:block}
+.tl i:nth-child(1){background:var(--tl-red)}.tl i:nth-child(2){background:var(--tl-yellow)}.tl i:nth-child(3){background:var(--tl-green)}
+.nav-btn{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:8px;font-size:var(--s-13);color:var(--text-2);text-align:left;transition:background .15s,color .15s}
+.nav-btn .ic{font-size:17px}
+.nav-btn:hover{background:var(--raised);color:var(--text)}
+.nav-btn[aria-selected="true"]{background:var(--raised);color:var(--text);font-weight:500}
+.nav-btn[aria-selected="true"] .ic{color:var(--cable)}
+.side .side-foot{margin-top:auto;padding:10px;border-top:1px solid var(--line);display:flex;align-items:center;gap:8px;font-size:var(--s-11);color:var(--text-3)}
+.side .side-foot svg{width:28px;height:14px;color:var(--text-2)}
+.pane{display:grid;grid-template-rows:52px 1fr 56px;min-width:0}
+.pane-top{display:flex;align-items:center;padding:0 28px;border-bottom:1px solid var(--line)}
+.pane-top h3{font-size:var(--s-15);font-weight:600}
+.pane-top .sub{margin-left:auto;font-family:var(--f-mono);font-size:var(--s-11);color:var(--text-3)}
+.pane-body{padding:8px 28px;overflow:hidden}
+.pane-panel[hidden]{display:none}
+.field{display:grid;grid-template-columns:150px 1fr;gap:16px;align-items:start;padding:12px 0;border-bottom:1px solid var(--line)}
+.field:last-child{border-bottom:0}
+.field > label, .field > .lbl{font-size:var(--s-13);color:var(--text);padding-top:5px;font-weight:500}
+.help{font-size:var(--s-11);color:var(--text-3);margin-top:6px}
+.select{position:relative;display:inline-flex;align-items:center}
+.select select{appearance:none;-webkit-appearance:none;background:var(--raised);color:var(--text);border:1px solid var(--line-2);border-radius:8px;height:30px;padding:0 34px 0 12px;font-family:var(--f-mono);font-size:12px;cursor:pointer}
+.select .ic{position:absolute;right:10px;font-size:12px;color:var(--text-2);pointer-events:none;transform:rotate(90deg)}
+.switch{position:relative;width:38px;height:22px;border-radius:var(--r-pill);background:var(--line-2);transition:background .2s;flex:none}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:var(--text);transition:transform .2s var(--ease)}
+.switch[aria-checked="true"]{background:var(--cable)}
+.switch[aria-checked="true"]::after{transform:translateX(16px);background:var(--cable-ink)}
+.sw-row{display:flex;align-items:center;gap:12px}
+.sw-row .help{margin:0}
+.seg.num-seg button{font-family:var(--f-mono);font-size:12px;min-width:46px}
+.slider-row{display:flex;align-items:center;gap:12px}
+.slider-row .mono{font-size:var(--s-11);color:var(--text-3)}
+.slider-row output{font-family:var(--f-mono);font-variant-numeric:tabular-nums;font-size:var(--s-13);color:var(--text);min-width:64px;text-align:right}
+input[type=range]{-webkit-appearance:none;appearance:none;flex:1;height:22px;background:transparent;cursor:pointer;--p:100%}
+input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--cable) var(--p),var(--line-2) var(--p))}
+input[type=range]::-moz-range-track{height:4px;border-radius:2px;background:linear-gradient(90deg,var(--cable) var(--p),var(--line-2) var(--p))}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;margin-top:-6px;border-radius:50%;background:var(--text);border:2px solid var(--ink)}
+input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:var(--text);border:2px solid var(--ink)}
+.pane-foot{display:flex;align-items:center;gap:10px;padding:0 28px;border-top:1px solid var(--line);font-size:var(--s-13);color:var(--text-2)}
+.pane-foot .ic{font-size:15px;color:var(--text-3)}
+.pane-foot .btn{margin-left:auto;height:30px;padding:0 14px;font-size:var(--s-13)}
+.pane-foot.dirty .ic{color:var(--cable)}
+.pane-foot.dirty .note{color:var(--text)}
+.mini-list{list-style:none;border:1px solid var(--line);border-radius:var(--r-ctl);margin-top:12px}
+.mini-list li{display:flex;align-items:center;gap:12px;padding:12px 14px;font-size:var(--s-13)}
+.mini-list li + li{border-top:1px solid var(--line)}
+.mini-list .ic{font-size:20px;color:var(--text-2)}
+.mini-list .meta{font-size:var(--s-11);color:var(--text-3);font-family:var(--f-mono)}
+.mini-list .btn{margin-left:auto}
+.about{display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding-top:28px}
+.about svg.lm{width:120px;height:60px;color:var(--text)}
+.about h4{font-size:var(--s-24);font-weight:600}
+
+/* tablets */
+.tablet{width:1360px;height:880px;padding:40px;background:var(--bezel);border:1px solid var(--bezel-edge);border-radius:52px;position:relative}
+.tablet::before{content:"";position:absolute;top:17px;left:50%;width:7px;height:7px;margin-left:-3.5px;border-radius:50%;background:var(--ink);border:1px solid var(--bezel-edge)}
+.screen{position:relative;width:1280px;height:800px;border-radius:16px;overflow:hidden;background:var(--ink);color:var(--text)}
+
+/* board 3: pairing */
+.pair-top{position:absolute;left:96px;right:96px;top:36px;display:flex;align-items:center;gap:12px}
+.pair-top svg.lm{width:40px;height:20px;color:var(--text)}
+.pair-top .brand{font-size:var(--s-15);font-weight:600}
+.waiting{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:var(--s-13);color:var(--text-2);border:1px solid var(--line);border-radius:var(--r-pill);padding:6px 14px}
+.waiting .live-dot{background:var(--cable);animation:blink 1.6s ease-in-out infinite}
+.identity{position:absolute;left:96px;top:92px}
+.identity .eyebrow{font-family:var(--f-mono);font-size:var(--s-11);letter-spacing:.08em;text-transform:uppercase;color:var(--text-3)}
+.identity h2{font-size:var(--s-72);font-weight:600;letter-spacing:-.03em;line-height:1.02;margin-top:6px}
+.identity .l1{font-size:var(--s-18);color:var(--text);margin-top:8px}
+.identity .l1 .mono{color:var(--cable)}
+.identity .l2{font-size:var(--s-15);color:var(--text-2);display:flex;align-items:center;gap:6px;margin-top:2px}
+.hero{position:absolute;left:96px;top:300px;width:1088px;height:200px;z-index:3}
+.hero > svg{width:100%;height:100%;overflow:visible}
+.hero .dev{fill:none;stroke:var(--text);stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round}
+.hero .dev-fill{fill:var(--surface)}
+.hero .cab{stroke:var(--cable);stroke-width:4;fill:none;stroke-dasharray:var(--dash-hero)}
+.hero .pulse{fill:var(--cable);animation:travel 2.8s cubic-bezier(.45,0,.55,1) infinite;opacity:0}
+.hero .pulse:nth-of-type(2){animation-delay:.45s}
+.hero .pulse:nth-of-type(3){animation-delay:.9s}
+.hero-lbl{position:absolute;font-size:var(--s-13);color:var(--text-2);text-align:center;width:240px}
+.hero-lbl .mono{display:block;font-size:var(--s-15);color:var(--text);margin-top:2px}
+.hero-mid{position:absolute;white-space:nowrap;left:50%;top:100px;transform:translate(-50%,-50%);display:flex;align-items:center;gap:6px;background:var(--ink);padding:4px 12px;font-family:var(--f-mono);font-size:var(--s-13);color:var(--cable)}
+.steps{position:absolute;left:96px;right:96px;top:640px;display:grid;grid-template-columns:repeat(3,1fr);gap:32px}
+.step{display:flex;gap:14px;align-items:flex-start;font-size:var(--s-15);color:var(--text-2);padding-top:16px;border-top:1px solid var(--line)}
+.step b{color:var(--text);font-weight:500}
+.step .n{flex:none;width:28px;height:28px;border-radius:50%;border:1px solid var(--line-2);display:grid;place-items:center;font-family:var(--f-mono);font-size:var(--s-13);color:var(--text)}
+.step:last-child .n{border-color:var(--cable);color:var(--cable)}
+.pair-foot{position:absolute;left:96px;right:96px;bottom:28px;display:flex;justify-content:space-between;font-family:var(--f-mono);font-size:var(--s-11);color:var(--text-3)}
+.scrim{position:absolute;inset:0;background:var(--scrim);z-index:2;transition:opacity .3s var(--ease)}
+.approve{position:absolute;left:410px;top:190px;width:460px;z-index:4;background:var(--surface);border:1px solid var(--line-2);border-radius:var(--r-card);padding:28px;transition:opacity .3s var(--ease),transform .3s var(--ease)}
+.approve::before,.approve::after{content:"";position:absolute;top:205px;width:10px;height:10px;border-radius:50%;background:var(--cable)}
+.approve::before{left:-6px}.approve::after{right:-6px}
+.approve .eyebrow{display:flex;align-items:center;gap:8px;font-family:var(--f-mono);font-size:var(--s-11);letter-spacing:.08em;text-transform:uppercase;color:var(--text-3)}
+.approve .eyebrow svg{width:28px;height:14px;color:var(--text-2)}
+.approve h3{margin-top:14px;font-weight:600;line-height:1.15}
+.approve h3 .a{display:block;font-size:var(--s-18);font-weight:500;color:var(--text-2)}
+.approve h3 .m{display:block;font-size:var(--s-24);color:var(--text);letter-spacing:-.01em}
+.code{display:flex;align-items:center;gap:14px;margin-top:18px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-ctl);background:var(--ink)}
+.code .k{font-size:var(--s-13);color:var(--text-2);line-height:1.3}
+.code .k small{display:block;font-size:var(--s-11);color:var(--text-3)}
+.digits{margin-left:auto;display:flex;gap:6px}
+.digits span{width:40px;height:48px;display:grid;place-items:center;border:1px solid var(--line-2);border-radius:8px;font-family:var(--f-mono);font-variant-numeric:tabular-nums;font-size:var(--s-24);font-weight:500;color:var(--cable)}
+.approve p.body{margin-top:16px;font-size:var(--s-15);color:var(--text-2)}
+.approve .btns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:22px}
+.approve .btns .btn{height:64px;font-size:var(--s-18)}
+.approve .once{margin-top:12px;text-align:center;font-size:var(--s-13);color:var(--text-3)}
+.pair[data-state="waiting"] .scrim,.pair[data-state="waiting"] .approve{opacity:0;pointer-events:none}
+.pair[data-state="waiting"] .approve{transform:translateY(8px)}
+.pair[data-state="prompt"] .hero-mid{opacity:0}
+.replay{position:absolute;right:96px;bottom:58px;z-index:5;font-family:var(--f-mono);font-size:var(--s-11);color:var(--text-2);border:1px solid var(--line-2);border-radius:var(--r-pill);padding:6px 12px;display:none}
+.replay:hover{color:var(--text);border-color:var(--text-3)}
+.pair[data-state="waiting"] .replay{display:inline-flex}
+.result{position:absolute;left:50%;top:228px;transform:translateX(-50%);z-index:5;font-size:var(--s-13);color:var(--text-2);display:none}
+@keyframes travel{0%{transform:translateX(0);opacity:0}12%{opacity:1}88%{opacity:1}100%{transform:translateX(600px);opacity:0}}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.hero .pulse,.waiting .live-dot{animation:none}.hero .pulse{opacity:1}.hero .pulse:nth-of-type(1){transform:translateX(150px)}.hero .pulse:nth-of-type(2){transform:translateX(300px)}.hero .pulse:nth-of-type(3){transform:translateX(450px)}}
+
+/* board 4: streamed desktop + overlay */
+.desk{position:absolute;inset:0;background:radial-gradient(120% 90% at 85% 10%,var(--wp-3),transparent 55%),linear-gradient(160deg,var(--wp-1),var(--wp-2))}
+.desk-bar{position:absolute;left:0;right:0;top:0;height:26px;background:rgba(15,17,21,.55);display:flex;align-items:center;gap:18px;padding:0 16px 0 360px;font-size:12px;color:var(--text)}
+.desk-bar .sp{margin-left:auto}
+.desk-bar b{font-weight:600}
+.desk-bar .mbi{display:flex;align-items:center;gap:5px}
+.desk-bar .mbi svg{width:26px;height:13px}
+.desk-bar .mbi .dot{width:5px;height:5px;border-radius:50%;background:var(--live)}
+.dwin{position:absolute;background:var(--win);border:1px solid rgba(243,241,234,.08);border-radius:10px;overflow:hidden}
+.dwin .bar{height:30px;background:var(--win-bar);display:flex;align-items:center;gap:7px;padding:0 12px;font-size:12px;color:var(--text-2)}
+.dwin .bar i{width:11px;height:11px;border-radius:50%;display:block}
+.dwin .bar i:nth-child(1){background:var(--tl-red)}.dwin .bar i:nth-child(2){background:var(--tl-yellow)}.dwin .bar i:nth-child(3){background:var(--tl-green)}
+.dwin .bar span{margin:0 auto;padding-right:50px}
+.editor{left:380px;top:52px;width:860px;height:470px}
+.ed-body{display:grid;grid-template-columns:190px 1fr;height:calc(100% - 30px)}
+.ed-tree{background:var(--win-side);padding:12px 0;font-size:12px;color:var(--text-2)}
+.ed-tree div{padding:3px 14px}
+.ed-tree .on{background:rgba(243,241,234,.06);color:var(--text)}
+.ed-tree .d{color:var(--text-3);text-transform:uppercase;font-size:10px;letter-spacing:.08em;padding-bottom:6px}
+.ed-code{padding:12px 0;font-family:var(--f-mono);font-size:12.5px;line-height:1.7;color:var(--text);white-space:pre;overflow:hidden}
+.ed-code .ln{display:inline-block;width:44px;text-align:right;padding-right:16px;color:var(--text-3)}
+.ed-code .cur{background:rgba(243,241,234,.05);display:block}
+.ed-code .k{color:var(--code-kw)}.ed-code .t{color:var(--code-type)}.ed-code .s{color:var(--code-str)}.ed-code .n{color:var(--code-num)}.ed-code .c{color:var(--code-com)}.ed-code .f{color:var(--code-fn)}
+.terminal{left:600px;top:450px;width:640px;height:310px;background:var(--term)}
+.term-body{padding:12px 14px;font-family:var(--f-mono);font-size:12px;line-height:1.65;color:var(--text-2);white-space:pre}
+.term-body .p{color:var(--live)}.term-body .w{color:var(--text)}
+.term-body .caret{display:inline-block;width:7px;height:14px;background:var(--text);vertical-align:-2px}
+
+.edge{position:absolute;left:0;top:0;bottom:0;width:4px;z-index:6;background:var(--cable)}
+[data-transport="wifi"] .edge{background:linear-gradient(var(--cable) 0 24.25%,transparent 24.25% 25.25%,var(--cable) 25.25% 49.5%,transparent 49.5% 50.5%,var(--cable) 50.5% 74.75%,transparent 74.75% 75.75%,var(--cable) 75.75% 100%)}
+.handle{position:absolute;left:0;top:50%;z-index:7;transform:translateY(-50%);width:30px;height:84px;border-radius:0 10px 10px 0;background:var(--cable);color:var(--cable-ink);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;opacity:0;pointer-events:none;transition:opacity .2s}
+.handle .ic{font-size:15px}
+.handle .grip{width:3px;height:22px;border-left:1px solid currentColor;border-right:1px solid currentColor;opacity:.6}
+.ovl[data-deck="hidden"] .handle{opacity:1;pointer-events:auto}
+.deck{position:absolute;left:4px;top:0;bottom:0;width:340px;z-index:5;background:var(--surface);border-right:1px solid var(--line);padding:20px 18px;display:flex;flex-direction:column;gap:20px;transition:transform .35s var(--ease)}
+.ovl[data-deck="hidden"] .deck{transform:translateX(calc(-100% - 8px))}
+.deck-top{display:flex;align-items:center;gap:10px}
+.deck-top svg.lm{width:30px;height:15px;color:var(--text)}
+.deck-top .ttl{font-size:var(--s-13);font-weight:600}
+.chip{margin-left:auto;display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:var(--r-pill);background:var(--ink);font-family:var(--f-mono);font-variant-numeric:tabular-nums;font-size:var(--s-11);color:var(--text)}
+.chip .ic{color:var(--cable);font-size:12px}
+.dk{font-size:var(--s-11);color:var(--text-3);letter-spacing:.06em;text-transform:uppercase;margin-bottom:8px}
+.apps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.app{height:84px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-size:var(--s-11);color:var(--text-2);transition:background .15s,border-color .15s}
+.app .ic{font-size:26px;color:var(--text)}
+.app:hover{border-color:var(--text-3)}
+.app:active{background:var(--cable);color:var(--cable-ink)}
+.app:active .ic{color:var(--cable-ink)}
+.media{border:1px solid var(--line);border-radius:var(--r-card);padding:12px 14px;background:var(--ink)}
+.media .tr{display:flex;align-items:baseline;gap:8px}
+.media .tr b{font-size:var(--s-15);font-weight:600}
+.media .tr span{font-size:var(--s-13);color:var(--text-2)}
+.prog{height:3px;background:var(--line-2);border-radius:2px;margin-top:10px;position:relative}
+.prog i{position:absolute;left:0;top:0;bottom:0;width:66.26%;background:var(--text);border-radius:2px}
+.times{display:flex;justify-content:space-between;font-family:var(--f-mono);font-variant-numeric:tabular-nums;font-size:var(--s-11);color:var(--text-3);margin-top:5px}
+.transport{display:flex;justify-content:center;gap:14px;margin-top:6px}
+.transport button{width:48px;height:48px;border-radius:50%;display:grid;place-items:center;font-size:20px;color:var(--text);transition:background .15s}
+.transport button:hover{background:var(--raised)}
+.transport button.pp{background:var(--text);color:var(--ink)}
+.vol{display:flex;align-items:center;gap:10px}
+.vol .mute{width:44px;height:44px;border-radius:var(--r-ctl);display:grid;place-items:center;border:1px solid var(--line);font-size:19px;color:var(--text);flex:none;transition:background .15s}
+.vol .mute[aria-pressed="true"]{background:var(--cable);color:var(--cable-ink);border-color:var(--cable)}
+.vol output{font-family:var(--f-mono);font-variant-numeric:tabular-nums;font-size:var(--s-13);min-width:36px;text-align:right}
+.vol.muted input{opacity:.35}
+.qc{display:flex;flex-direction:column;gap:10px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
+.qc-row{display:flex;align-items:center;gap:10px}
+.qc-row .lbl{font-size:var(--s-13);color:var(--text-2);width:78px;flex:none}
+.qc-row .seg{flex:1}
+.qc-row .seg button{flex:1;min-height:40px}
+.qc-btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.qc-btns .btn{height:44px;font-size:var(--s-13)}
+.qc-btns .btn .ic{font-size:16px}
+.qc-btns .btn[aria-pressed="true"]{background:var(--cable);color:var(--cable-ink);border-color:var(--cable)}
+
+@media (max-width:720px){
+  .canvas{padding:var(--sp-4)}
+  .page-head{gap:var(--sp-3)}
+  .page-head .mark{width:64px;height:32px}
+  .page-head .hint{margin-left:0}
+  .scene{padding:var(--sp-4);gap:var(--sp-6)}
+  .scene > .board-a,.scene > .board-b{flex:1 1 100%;max-width:none;margin-left:0}
+}
+</style>
+</head>
+<body data-transport="wifi">
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-wifi-high" viewBox="0 0 256 256"><path fill="currentColor" d="M140 204a12 12 0 1 1-12-12a12 12 0 0 1 12 12m97.08-117a172 172 0 0 0-218.16 0a8 8 0 0 0 10.16 12.37a156 156 0 0 1 197.84 0A8 8 0 0 0 237.08 87M205 122.77a124 124 0 0 0-153.94 0A8 8 0 0 0 61 135.31a108 108 0 0 1 134.06 0a8 8 0 0 0 11.24-1.3a8 8 0 0 0-1.3-11.24m-32.26 35.76a76.05 76.05 0 0 0-89.42 0a8 8 0 0 0 9.42 12.94a60 60 0 0 1 70.58 0a8 8 0 1 0 9.42-12.94"/></symbol>
+<symbol id="i-usb" viewBox="0 0 256 256"><path fill="currentColor" d="m252.44 121.34l-48-32A8 8 0 0 0 192 96v24H72V72h33a32 32 0 1 0 0-16H72a16 16 0 0 0-16 16v48H8a8 8 0 0 0 0 16h48v48a16 16 0 0 0 16 16h32v8a16 16 0 0 0 16 16h32a16 16 0 0 0 16-16v-32a16 16 0 0 0-16-16h-32a16 16 0 0 0-16 16v8H72v-48h120v24a8 8 0 0 0 12.44 6.66l48-32a8 8 0 0 0 0-13.32M136 48a16 16 0 1 1-16 16a16 16 0 0 1 16-16m-16 128h32v32h-32Zm88-30.95V111l25.58 17Z"/></symbol>
+<symbol id="i-laptop" viewBox="0 0 256 256"><path fill="currentColor" d="M232 168h-8V72a24 24 0 0 0-24-24H56a24 24 0 0 0-24 24v96h-8a8 8 0 0 0-8 8v16a24 24 0 0 0 24 24h176a24 24 0 0 0 24-24v-16a8 8 0 0 0-8-8M48 72a8 8 0 0 1 8-8h144a8 8 0 0 1 8 8v96H48Zm176 120a8 8 0 0 1-8 8H40a8 8 0 0 1-8-8v-8h192ZM152 88a8 8 0 0 1-8 8h-32a8 8 0 0 1 0-16h32a8 8 0 0 1 8 8"/></symbol>
+<symbol id="i-device-tablet" viewBox="0 0 256 256"><path fill="currentColor" d="M192 24H64a24 24 0 0 0-24 24v160a24 24 0 0 0 24 24h128a24 24 0 0 0 24-24V48a24 24 0 0 0-24-24M56 72h144v112H56Zm8-32h128a8 8 0 0 1 8 8v8H56v-8a8 8 0 0 1 8-8m128 176H64a8 8 0 0 1-8-8v-8h144v8a8 8 0 0 1-8 8"/></symbol>
+<symbol id="i-gear-six" viewBox="0 0 256 256"><path fill="currentColor" d="M128 80a48 48 0 1 0 48 48a48.05 48.05 0 0 0-48-48m0 80a32 32 0 1 1 32-32a32 32 0 0 1-32 32m109.94-52.79a8 8 0 0 0-3.89-5.4l-29.83-17l-.12-33.62a8 8 0 0 0-2.83-6.08a111.9 111.9 0 0 0-36.72-20.67a8 8 0 0 0-6.46.59L128 41.85L97.88 25a8 8 0 0 0-6.47-.6a112.1 112.1 0 0 0-36.68 20.75a8 8 0 0 0-2.83 6.07l-.15 33.65l-29.83 17a8 8 0 0 0-3.89 5.4a106.5 106.5 0 0 0 0 41.56a8 8 0 0 0 3.89 5.4l29.83 17l.12 33.62a8 8 0 0 0 2.83 6.08a111.9 111.9 0 0 0 36.72 20.67a8 8 0 0 0 6.46-.59L128 214.15L158.12 231a7.9 7.9 0 0 0 3.9 1a8.1 8.1 0 0 0 2.57-.42a112.1 112.1 0 0 0 36.68-20.73a8 8 0 0 0 2.83-6.07l.15-33.65l29.83-17a8 8 0 0 0 3.89-5.4a106.5 106.5 0 0 0-.03-41.52m-15 34.91l-28.57 16.25a8 8 0 0 0-3 3c-.58 1-1.19 2.06-1.81 3.06a7.94 7.94 0 0 0-1.22 4.21l-.15 32.25a95.9 95.9 0 0 1-25.37 14.3L134 199.13a8 8 0 0 0-3.91-1h-3.83a8.1 8.1 0 0 0-4.1 1l-28.84 16.1A96 96 0 0 1 67.88 201l-.11-32.2a8 8 0 0 0-1.22-4.22c-.62-1-1.23-2-1.8-3.06a8.1 8.1 0 0 0-3-3.06l-28.6-16.29a90.5 90.5 0 0 1 0-28.26l28.52-16.28a8 8 0 0 0 3-3c.58-1 1.19-2.06 1.81-3.06a7.94 7.94 0 0 0 1.22-4.21l.15-32.25a95.9 95.9 0 0 1 25.37-14.3L122 56.87a8 8 0 0 0 4.1 1h3.64a8.1 8.1 0 0 0 4.1-1l28.84-16.1A96 96 0 0 1 188.12 55l.11 32.2a8 8 0 0 0 1.22 4.22c.62 1 1.23 2 1.8 3.06a8.1 8.1 0 0 0 3 3.06l28.6 16.29a90.5 90.5 0 0 1 .05 28.29Z"/></symbol>
+<symbol id="i-power" viewBox="0 0 256 256"><path fill="currentColor" d="M120 128V48a8 8 0 0 1 16 0v80a8 8 0 0 1-16 0m60.37-78.7a8 8 0 0 0-8.74 13.4C194.74 77.77 208 101.57 208 128a80 80 0 0 1-160 0c0-26.43 13.26-50.23 36.37-65.3a8 8 0 0 0-8.74-13.4C47.9 67.38 32 96.06 32 128a96 96 0 0 0 192 0c0-31.94-15.9-60.62-43.63-78.7"/></symbol>
+<symbol id="i-plug" viewBox="0 0 256 256"><path fill="currentColor" d="M237.66 66.34a8 8 0 0 0-11.32 0L192 100.69L155.31 64l34.35-34.34a8 8 0 1 0-11.32-11.32L144 52.69l-26.34-26.35a8 8 0 0 0-11.32 11.32l6.35 6.34l-53 53a40 40 0 0 0 0 56.57l15.71 15.71l-49.06 49.06a8 8 0 0 0 11.32 11.32l49.09-49.09l15.71 15.71a40 40 0 0 0 56.57 0l53-53l6.34 6.35a8 8 0 0 0 11.32-11.32L203.31 112l34.35-34.34a8 8 0 0 0 0-11.32M147.72 185a24 24 0 0 1-33.95 0L71 142.23a24 24 0 0 1 0-33.95l53-53L200.69 132Z"/></symbol>
+<symbol id="i-compass" viewBox="0 0 256 256"><path fill="currentColor" d="M128 24a104 104 0 1 0 104 104A104.11 104.11 0 0 0 128 24m0 192a88 88 0 1 1 88-88a88.1 88.1 0 0 1-88 88m44.42-143.16l-64 32a8.05 8.05 0 0 0-3.58 3.58l-32 64A8 8 0 0 0 80 184a8.1 8.1 0 0 0 3.58-.84l64-32a8.05 8.05 0 0 0 3.58-3.58l32-64a8 8 0 0 0-10.74-10.74M138 138l-40.11 20.11L118 118l40.15-20.07Z"/></symbol>
+<symbol id="i-music-notes" viewBox="0 0 256 256"><path fill="currentColor" d="M212.92 17.69a8 8 0 0 0-6.86-1.45l-128 32A8 8 0 0 0 72 56v110.08A36 36 0 1 0 88 196v-85.75l112-28v51.83A36 36 0 1 0 216 164V24a8 8 0 0 0-3.08-6.31M52 216a20 20 0 1 1 20-20a20 20 0 0 1-20 20M88 93.75v-31.5l112-28v31.5ZM180 184a20 20 0 1 1 20-20a20 20 0 0 1-20 20"/></symbol>
+<symbol id="i-note-pencil" viewBox="0 0 256 256"><path fill="currentColor" d="m229.66 58.34l-32-32a8 8 0 0 0-11.32 0l-96 96A8 8 0 0 0 88 128v32a8 8 0 0 0 8 8h32a8 8 0 0 0 5.66-2.34l96-96a8 8 0 0 0 0-11.32M124.69 152H104v-20.69l64-64L188.69 88ZM200 76.69L179.31 56L192 43.31L212.69 64ZM224 128v80a16 16 0 0 1-16 16H48a16 16 0 0 1-16-16V48a16 16 0 0 1 16-16h80a8 8 0 0 1 0 16H48v160h160v-80a8 8 0 0 1 16 0"/></symbol>
+<symbol id="i-terminal-window" viewBox="0 0 256 256"><path fill="currentColor" d="M128 128a8 8 0 0 1-3 6.25l-40 32a8 8 0 1 1-10-12.5L107.19 128L75 102.25a8 8 0 1 1 10-12.5l40 32a8 8 0 0 1 3 6.25m48 24h-40a8 8 0 0 0 0 16h40a8 8 0 0 0 0-16m56-96v144a16 16 0 0 1-16 16H40a16 16 0 0 1-16-16V56a16 16 0 0 1 16-16h176a16 16 0 0 1 16 16m-16 144V56H40v144z"/></symbol>
+<symbol id="i-pen-nib" viewBox="0 0 256 256"><path fill="currentColor" d="M248 92.68a15.86 15.86 0 0 0-4.69-11.31l-68.68-68.69a16 16 0 0 0-22.63 0l-28.43 28.43l-58 21.77a16.06 16.06 0 0 0-10.22 12.35L32.11 214.68A8 8 0 0 0 40 224a8.4 8.4 0 0 0 1.32-.11l139.44-23.24a16 16 0 0 0 12.35-10.17l21.77-58L243.31 104A15.87 15.87 0 0 0 248 92.68m-69.87 92.19L63.32 204l47.37-47.37a28 28 0 1 0-11.32-11.32L52 192.7L71.13 77.86L126 57.29L198.7 130ZM112 132a12 12 0 1 1 12 12a12 12 0 0 1-12-12m96-15.32L139.31 48l24-24L232 92.68Z"/></symbol>
+<symbol id="i-chat-circle-dots" viewBox="0 0 256 256"><path fill="currentColor" d="M140 128a12 12 0 1 1-12-12a12 12 0 0 1 12 12m-56-12a12 12 0 1 0 12 12a12 12 0 0 0-12-12m88 0a12 12 0 1 0 12 12a12 12 0 0 0-12-12m60 12a104 104 0 0 1-152.88 91.82l-34.05 11.35a16 16 0 0 1-20.24-20.24l11.35-34.05A104 104 0 1 1 232 128m-16 0a88 88 0 1 0-164.19 44.06a8 8 0 0 1 .66 6.54L40 216l37.4-12.47a7.9 7.9 0 0 1 2.53-.42a8 8 0 0 1 4 1.08A88 88 0 0 0 216 128"/></symbol>
+<symbol id="i-skip-back" viewBox="0 0 256 256"><path fill="currentColor" d="M199.81 34a16 16 0 0 0-16.24.43L64 109.23V40a8 8 0 0 0-16 0v176a8 8 0 0 0 16 0v-69.23l119.57 74.78A15.95 15.95 0 0 0 208 208.12V47.88A15.86 15.86 0 0 0 199.81 34M192 208L64.16 128L192 48.07Z"/></symbol>
+<symbol id="i-play" viewBox="0 0 256 256"><path fill="currentColor" d="M232.4 114.49L88.32 26.35a16 16 0 0 0-16.2-.3A15.86 15.86 0 0 0 64 39.87v176.26A15.94 15.94 0 0 0 80 232a16.07 16.07 0 0 0 8.36-2.35l144.04-88.14a15.81 15.81 0 0 0 0-27ZM80 215.94V40l143.83 88Z"/></symbol>
+<symbol id="i-pause" viewBox="0 0 256 256"><path fill="currentColor" d="M200 32h-40a16 16 0 0 0-16 16v160a16 16 0 0 0 16 16h40a16 16 0 0 0 16-16V48a16 16 0 0 0-16-16m0 176h-40V48h40ZM96 32H56a16 16 0 0 0-16 16v160a16 16 0 0 0 16 16h40a16 16 0 0 0 16-16V48a16 16 0 0 0-16-16m0 176H56V48h40Z"/></symbol>
+<symbol id="i-skip-forward" viewBox="0 0 256 256"><path fill="currentColor" d="M200 32a8 8 0 0 0-8 8v69.23L72.43 34.45A15.95 15.95 0 0 0 48 47.88v160.24a16 16 0 0 0 24.43 13.43L192 146.77V216a8 8 0 0 0 16 0V40a8 8 0 0 0-8-8M64 207.93V48.05l127.84 80Z"/></symbol>
+<symbol id="i-speaker-high" viewBox="0 0 256 256"><path fill="currentColor" d="M155.51 24.81a8 8 0 0 0-8.42.88L77.25 80H32a16 16 0 0 0-16 16v64a16 16 0 0 0 16 16h45.25l69.84 54.31A8 8 0 0 0 160 224V32a8 8 0 0 0-4.49-7.19M32 96h40v64H32Zm112 111.64l-56-43.55V91.91l56-43.55Zm54-106.08a40 40 0 0 1 0 52.88a8 8 0 0 1-12-10.58a24 24 0 0 0 0-31.72a8 8 0 0 1 12-10.58M248 128a79.9 79.9 0 0 1-20.37 53.34a8 8 0 0 1-11.92-10.67a64 64 0 0 0 0-85.33a8 8 0 1 1 11.92-10.67A79.83 79.83 0 0 1 248 128"/></symbol>
+<symbol id="i-speaker-x" viewBox="0 0 256 256"><path fill="currentColor" d="M155.51 24.81a8 8 0 0 0-8.42.88L77.25 80H32a16 16 0 0 0-16 16v64a16 16 0 0 0 16 16h45.25l69.84 54.31A8 8 0 0 0 160 224V32a8 8 0 0 0-4.49-7.19M32 96h40v64H32Zm112 111.64l-56-43.55V91.91l56-43.55Zm101.66-61.3a8 8 0 0 1-11.32 11.32L216 139.31l-18.34 18.35a8 8 0 0 1-11.32-11.32L204.69 128l-18.35-18.34a8 8 0 0 1 11.32-11.32L216 116.69l18.34-18.35a8 8 0 0 1 11.32 11.32L227.31 128Z"/></symbol>
+<symbol id="i-hand-pointing" viewBox="0 0 256 256"><path fill="currentColor" d="M196 88a27.86 27.86 0 0 0-13.35 3.39A28 28 0 0 0 144 74.7V44a28 28 0 0 0-56 0v80l-3.82-6.13A28 28 0 0 0 35.73 146l4.67 8.23C74.81 214.89 89.05 240 136 240a88.1 88.1 0 0 0 88-88v-36a28 28 0 0 0-28-28m12 64a72.08 72.08 0 0 1-72 72c-37.63 0-47.84-18-81.68-77.68l-4.69-8.27V138A12 12 0 0 1 54 121.61a11.9 11.9 0 0 1 6-1.6a12 12 0 0 1 10.41 6a2 2 0 0 0 .14.23l18.67 30A8 8 0 0 0 104 152V44a12 12 0 0 1 24 0v68a8 8 0 0 0 16 0v-12a12 12 0 0 1 24 0v20a8 8 0 0 0 16 0v-4a12 12 0 0 1 24 0Z"/></symbol>
+<symbol id="i-cursor" viewBox="0 0 256 256"><path fill="currentColor" d="M168 132.69L214.08 115l.33-.13a16 16 0 0 0-1.41-29.8L52.92 32.8A15.95 15.95 0 0 0 32.8 52.92L85.07 213a15.82 15.82 0 0 0 14.41 11h.78a15.84 15.84 0 0 0 14.61-9.59l.13-.33L132.69 168L184 219.31a16 16 0 0 0 22.63 0l12.68-12.68a16 16 0 0 0 0-22.63ZM195.31 208L144 156.69a16 16 0 0 0-26 4.93c0 .11-.09.22-.13.32l-17.65 46L48 48l159.85 52.2l-45.95 17.64l-.32.13a16 16 0 0 0-4.93 26L208 195.31Z"/></symbol>
+<symbol id="i-pen" viewBox="0 0 256 256"><path fill="currentColor" d="m227.32 73.37l-44.69-44.68a16 16 0 0 0-22.63 0L36.69 152A15.86 15.86 0 0 0 32 163.31V208a16 16 0 0 0 16 16h44.69a15.86 15.86 0 0 0 11.31-4.69l83.67-83.66l3.48 13.9l-36.8 36.79a8 8 0 0 0 11.31 11.32l40-40a8 8 0 0 0 2.11-7.6l-6.9-27.61L227.32 96a16 16 0 0 0 0-22.63M48 179.31L76.69 208H48Zm48 25.38L51.31 160L136 75.31L180.69 120Zm96-96L147.32 64l24-24L216 84.69Z"/></symbol>
+<symbol id="i-lock-simple" viewBox="0 0 256 256"><path fill="currentColor" d="M208 80h-32V56a48 48 0 0 0-96 0v24H48a16 16 0 0 0-16 16v112a16 16 0 0 0 16 16h160a16 16 0 0 0 16-16V96a16 16 0 0 0-16-16M96 56a32 32 0 0 1 64 0v24H96Zm112 152H48V96h160z"/></symbol>
+<symbol id="i-eye-slash" viewBox="0 0 256 256"><path fill="currentColor" d="M53.92 34.62a8 8 0 1 0-11.84 10.76l19.24 21.17C25 88.84 9.38 123.2 8.69 124.76a8 8 0 0 0 0 6.5c.35.79 8.82 19.57 27.65 38.4C61.43 194.74 93.12 208 128 208a127.1 127.1 0 0 0 52.07-10.83l22 24.21a8 8 0 1 0 11.84-10.76Zm47.33 75.84l41.67 45.85a32 32 0 0 1-41.67-45.85M128 192c-30.78 0-57.67-11.19-79.93-33.25A133.2 133.2 0 0 1 25 128c4.69-8.79 19.66-33.39 47.35-49.38l18 19.75a48 48 0 0 0 63.66 70l14.73 16.2A112 112 0 0 1 128 192m6-95.43a8 8 0 0 1 3-15.72a48.16 48.16 0 0 1 38.77 42.64a8 8 0 0 1-7.22 8.71a6 6 0 0 1-.75 0a8 8 0 0 1-8-7.26A32.09 32.09 0 0 0 134 96.57m113.28 34.69c-.42.94-10.55 23.37-33.36 43.8a8 8 0 1 1-10.67-11.92a132.8 132.8 0 0 0 27.8-35.14a133.2 133.2 0 0 0-23.12-30.77C185.67 75.19 158.78 64 128 64a118.4 118.4 0 0 0-19.36 1.57A8 8 0 1 1 106 49.79A134 134 0 0 1 128 48c34.88 0 66.57 13.26 91.66 38.35c18.83 18.83 27.3 37.62 27.65 38.41a8 8 0 0 1 0 6.5Z"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 256 256"><path fill="currentColor" d="M208 40H48a24 24 0 0 0-24 24v112a24 24 0 0 0 24 24h160a24 24 0 0 0 24-24V64a24 24 0 0 0-24-24m8 136a8 8 0 0 1-8 8H48a8 8 0 0 1-8-8V64a8 8 0 0 1 8-8h160a8 8 0 0 1 8 8Zm-48 48a8 8 0 0 1-8 8H96a8 8 0 0 1 0-16h64a8 8 0 0 1 8 8"/></symbol>
+<symbol id="i-squares-four" viewBox="0 0 256 256"><path fill="currentColor" d="M104 40H56a16 16 0 0 0-16 16v48a16 16 0 0 0 16 16h48a16 16 0 0 0 16-16V56a16 16 0 0 0-16-16m0 64H56V56h48zm96-64h-48a16 16 0 0 0-16 16v48a16 16 0 0 0 16 16h48a16 16 0 0 0 16-16V56a16 16 0 0 0-16-16m0 64h-48V56h48zm-96 32H56a16 16 0 0 0-16 16v48a16 16 0 0 0 16 16h48a16 16 0 0 0 16-16v-48a16 16 0 0 0-16-16m0 64H56v-48h48zm96-64h-48a16 16 0 0 0-16 16v48a16 16 0 0 0 16 16h48a16 16 0 0 0 16-16v-48a16 16 0 0 0-16-16m0 64h-48v-48h48z"/></symbol>
+<symbol id="i-info" viewBox="0 0 256 256"><path fill="currentColor" d="M128 24a104 104 0 1 0 104 104A104.11 104.11 0 0 0 128 24m0 192a88 88 0 1 1 88-88a88.1 88.1 0 0 1-88 88m16-40a8 8 0 0 1-8 8a16 16 0 0 1-16-16v-40a8 8 0 0 1 0-16a16 16 0 0 1 16 16v40a8 8 0 0 1 8 8m-32-92a12 12 0 1 1 12 12a12 12 0 0 1-12-12"/></symbol>
+<symbol id="i-device-mobile" viewBox="0 0 256 256"><path fill="currentColor" d="M176 16H80a24 24 0 0 0-24 24v176a24 24 0 0 0 24 24h96a24 24 0 0 0 24-24V40a24 24 0 0 0-24-24M72 64h112v128H72Zm8-32h96a8 8 0 0 1 8 8v8H72v-8a8 8 0 0 1 8-8m96 192H80a8 8 0 0 1-8-8v-8h112v8a8 8 0 0 1-8 8"/></symbol>
+<symbol id="i-check" viewBox="0 0 256 256"><path fill="currentColor" d="m229.66 77.66l-128 128a8 8 0 0 1-11.32 0l-56-56a8 8 0 0 1 11.32-11.32L96 188.69L218.34 66.34a8 8 0 0 1 11.32 11.32"/></symbol>
+<symbol id="i-caret-right" viewBox="0 0 256 256"><path fill="currentColor" d="m181.66 133.66l-80 80a8 8 0 0 1-11.32-11.32L164.69 128L90.34 53.66a8 8 0 0 1 11.32-11.32l80 80a8 8 0 0 1 0 11.32"/></symbol>
+<symbol id="i-arrows-clockwise" viewBox="0 0 256 256"><path fill="currentColor" d="M224 48v48a8 8 0 0 1-8 8h-48a8 8 0 0 1 0-16h28.69l-14.63-14.63a79.56 79.56 0 0 0-56.13-23.43h-.45a79.52 79.52 0 0 0-55.89 22.77a8 8 0 0 1-11.18-11.44a96 96 0 0 1 135 .79L208 76.69V48a8 8 0 0 1 16 0m-37.59 135.29a80 80 0 0 1-112.47-.66L59.31 168H88a8 8 0 0 0 0-16H40a8 8 0 0 0-8 8v48a8 8 0 0 0 16 0v-28.69l14.63 14.63A95.43 95.43 0 0 0 130 222.06h.53a95.36 95.36 0 0 0 67.07-27.33a8 8 0 0 0-11.18-11.44Z"/></symbol>
+<symbol id="i-sign-out" viewBox="0 0 256 256"><path fill="currentColor" d="M120 216a8 8 0 0 1-8 8H48a8 8 0 0 1-8-8V40a8 8 0 0 1 8-8h64a8 8 0 0 1 0 16H56v160h56a8 8 0 0 1 8 8m109.66-93.66l-40-40a8 8 0 0 0-11.32 11.32L204.69 120H112a8 8 0 0 0 0 16h92.69l-26.35 26.34a8 8 0 0 0 11.32 11.32l40-40a8 8 0 0 0 0-11.32"/></symbol>
+<symbol id="i-sliders-horizontal" viewBox="0 0 256 256"><path fill="currentColor" d="M40 88h33a32 32 0 0 0 62 0h81a8 8 0 0 0 0-16h-81a32 32 0 0 0-62 0H40a8 8 0 0 0 0 16m64-24a16 16 0 1 1-16 16a16 16 0 0 1 16-16m112 104h-17a32 32 0 0 0-62 0H40a8 8 0 0 0 0 16h97a32 32 0 0 0 62 0h17a8 8 0 0 0 0-16m-48 24a16 16 0 1 1 16-16a16 16 0 0 1-16 16"/></symbol>
+<symbol id="i-shield-check" viewBox="0 0 256 256"><path fill="currentColor" d="M208 40H48a16 16 0 0 0-16 16v56c0 52.72 25.52 84.67 46.93 102.19c23.06 18.86 46 25.26 47 25.53a8 8 0 0 0 4.2 0c1-.27 23.91-6.67 47-25.53C198.48 196.67 224 164.72 224 112V56a16 16 0 0 0-16-16m0 72c0 37.07-13.66 67.16-40.6 89.42a129.3 129.3 0 0 1-39.4 22.2a128.3 128.3 0 0 1-38.92-21.81C61.82 179.51 48 149.3 48 112V56h160ZM82.34 141.66a8 8 0 0 1 11.32-11.32L112 148.69l50.34-50.35a8 8 0 0 1 11.32 11.32l-56 56a8 8 0 0 1-11.32 0Z"/></symbol>
+</svg>
+
+<main class="canvas">
+  <header class="page-head">
+    <svg class="lm mark" viewBox="0 0 48 24" aria-label="DroidScreen link mark">
+      <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+      <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+      <line class="cab live" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+    </svg>
+    <div>
+      <h1>DroidScreen — Link Line</h1>
+      <p>The connection is the brand: one signal-yellow cable joins Mac and tablet in every surface, gapped for Wi-Fi, solid for USB.</p>
+    </div>
+    <span class="hint">Try: Wi-Fi / USB in the popover · sidebar · Hide Deck · Allow / Deny</span>
+  </header>
+
+  <!-- ROW 1 -->
+  <section class="row">
+    <div class="scene">
+      <div class="board-a">
+        <div class="caption"><b>01</b> macOS menu bar popover · streaming</div>
+        <div class="fit" data-w="400" data-h="676"><div class="fit-inner" style="width:400px">
+          <div class="mb-crop">
+            <div class="menubar" role="presentation">
+              <span class="mb-icon" title="DroidScreen — live">
+                <svg class="lm" viewBox="0 0 48 24" aria-hidden="true">
+                  <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+                  <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+                  <line class="cab live" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+                </svg>
+                <span class="dot"></span>
+              </span>
+              <svg class="ic"><use href="#i-wifi-high"/></svg>
+              <svg class="ic"><use href="#i-sliders-horizontal"/></svg>
+              <span class="mb-clock">Mon 9 Nov 14:32</span>
+            </div>
+          </div>
+          <div class="popover" role="dialog" aria-label="DroidScreen">
+            <div class="pop-head">
+              <svg class="lm mark" viewBox="0 0 48 24" aria-hidden="true">
+                <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+                <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+                <line class="cab live" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+              </svg>
+              <div>
+                <h2>DroidScreen</h2>
+                <div class="status"><span class="live-dot"></span>Streaming to POCO Pad</div>
+              </div>
+              <span class="pill-live">LIVE</span>
+            </div>
+
+            <div class="strip">
+              <span class="end" title="Mac"><svg class="ic" role="img" aria-label="Mac"><use href="#i-laptop"/></svg></span>
+              <span class="wire">
+                <svg viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><line class="cab live" x1="0" y1="3" x2="100" y2="3" pathLength="100" stroke="var(--cable)" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+                <span class="tag"><span class="t-wifi" style="display:inline-flex"><svg class="ic"><use href="#i-wifi-high"/></svg></span><span class="t-usb" style="display:inline-flex"><svg class="ic"><use href="#i-usb"/></svg></span><span class="js-tname">Wi-Fi</span><span>·</span><span class="num">30 ms</span></span>
+              </span>
+              <span class="end">POCO Pad<svg class="ic"><use href="#i-device-tablet"/></svg></span>
+            </div>
+
+            <div class="conn">
+              <span class="addr js-conn">Wi-Fi · 192.168.0.140 · 5 GHz</span>
+            </div>
+            <div class="conn conn-2">
+              <span>Transport</span>
+              <div class="seg" role="group" aria-label="Transport">
+                <button type="button" data-tp="wifi" aria-pressed="true"><svg class="ic"><use href="#i-wifi-high"/></svg>Wi-Fi</button>
+                <button type="button" data-tp="usb" aria-pressed="false"><svg class="ic"><use href="#i-usb"/></svg>USB</button>
+              </div>
+            </div>
+
+            <div class="stats">
+              <div class="stat"><div class="k">Latency</div><div class="v">30<small>ms</small></div><div class="sub">p95 33 ms</div></div>
+              <div class="stat"><div class="k">Frame rate</div><div class="v">57<small>fps</small></div><div class="sub">target 60</div></div>
+              <div class="stat"><div class="k">Bitrate</div><div class="v">2.5<small>Mbps</small></div><div class="sub">cap 30</div></div>
+            </div>
+            <div class="spark">
+              <div class="k">Latency · last 60 s <span>28–36 ms · peak 41</span></div>
+              <svg id="spark" viewBox="0 0 300 34" preserveAspectRatio="none" aria-label="Latency over the last 60 seconds"></svg>
+            </div>
+
+            <div class="display-line"><svg class="ic"><use href="#i-monitor"/></svg><span class="mono">2560 × 1600</span> · Retina · HEVC</div>
+
+            <div class="sec-k">Tablets</div>
+            <ul class="dev-list">
+              <li class="dev-row">
+                <svg class="ic"><use href="#i-device-tablet"/></svg>
+                <div><div class="nm">POCO Pad</div><div class="meta ok"><span class="js-tname">Wi-Fi</span> · connected</div></div>
+                <span class="r" title="Current"><svg class="ic"><use href="#i-check"/></svg></span>
+              </li>
+              <li class="dev-row">
+                <svg class="ic"><use href="#i-device-tablet"/></svg>
+                <div><div class="nm">Galaxy Tab S9</div><div class="meta">Wi-Fi · not paired</div></div>
+                <span class="r"><button class="btn btn-primary btn-sm" type="button">Pair</button></span>
+              </li>
+            </ul>
+            <div class="actions">
+              <button class="act danger" type="button"><svg class="ic"><use href="#i-plug"/></svg>Disconnect</button>
+              <button class="act" type="button"><svg class="ic"><use href="#i-gear-six"/></svg>Settings…<kbd>⌘,</kbd></button>
+              <button class="act" type="button"><svg class="ic"><use href="#i-power"/></svg>Quit DroidScreen<kbd>⌘Q</kbd></button>
+            </div>
+          </div>
+        </div></div>
+      </div>
+
+      <div class="board-b">
+        <div class="caption"><b>02</b> macOS settings window · Display</div>
+        <div class="fit" data-w="720" data-h="520"><div class="fit-inner" style="width:720px">
+          <div class="win">
+            <nav class="side" role="tablist" aria-label="Settings">
+              <div class="tl" aria-hidden="true"><i></i><i></i><i></i></div>
+              <button class="nav-btn" role="tab" data-pane="general" aria-selected="false"><svg class="ic"><use href="#i-gear-six"/></svg>General</button>
+              <button class="nav-btn" role="tab" data-pane="display" aria-selected="true"><svg class="ic"><use href="#i-monitor"/></svg>Display</button>
+              <button class="nav-btn" role="tab" data-pane="devices" aria-selected="false"><svg class="ic"><use href="#i-device-tablet"/></svg>Devices</button>
+              <button class="nav-btn" role="tab" data-pane="deck" aria-selected="false"><svg class="ic"><use href="#i-squares-four"/></svg>Deck</button>
+              <button class="nav-btn" role="tab" data-pane="about" aria-selected="false"><svg class="ic"><use href="#i-info"/></svg>About</button>
+              <div class="side-foot">
+                <svg class="lm" viewBox="0 0 48 24" aria-hidden="true">
+                  <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+                  <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+                  <line class="cab live" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+                </svg>
+                <span>POCO Pad · <span class="js-tname">Wi-Fi</span></span>
+              </div>
+            </nav>
+            <div class="pane">
+              <div class="pane-top"><h3 id="pane-title">Display</h3><span class="sub">POCO Pad</span></div>
+              <div class="pane-body">
+                <div class="pane-panel" data-panel="display">
+                  <div class="field">
+                    <label for="res">Resolution</label>
+                    <div>
+                      <span class="select"><select id="res" class="js-dirty">
+                        <option selected>2560 × 1600 (Native)</option>
+                        <option>1920 × 1200</option>
+                        <option>1600 × 1000</option>
+                        <option>1280 × 800</option>
+                      </select><svg class="ic"><use href="#i-caret-right"/></svg></span>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <span class="lbl">Retina (HiDPI)</span>
+                    <div class="sw-row"><button class="switch js-dirty" role="switch" aria-checked="true" aria-label="Retina (HiDPI)" type="button"></button><span class="help">Sharper text, same workspace size</span></div>
+                  </div>
+                  <div class="field">
+                    <span class="lbl">Frame rate</span>
+                    <div>
+                      <div class="seg num-seg js-seg js-dirty" role="group" aria-label="Frame rate">
+                        <button type="button" aria-pressed="false">30</button><button type="button" aria-pressed="true">60</button><button type="button" aria-pressed="false">120</button>
+                      </div><span class="mono" style="font-size:11px;color:var(--text-3);margin-left:8px">fps</span>
+                      <div class="help">60 fps recommended over Wi-Fi</div>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <span class="lbl">Still-screen refresh</span>
+                    <div>
+                      <div class="seg num-seg js-seg js-dirty" role="group" aria-label="Still-screen refresh">
+                        <button type="button" aria-pressed="false">1</button><button type="button" aria-pressed="true">10</button><button type="button" aria-pressed="false">15</button><button type="button" aria-pressed="false">30</button>
+                      </div><span class="mono" style="font-size:11px;color:var(--text-3);margin-left:8px">fps</span>
+                      <div class="help">Keeps the tablet responsive while saving battery</div>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="br">Bitrate cap</label>
+                    <div>
+                      <div class="slider-row"><span class="mono">5</span><input id="br" class="js-dirty" type="range" min="5" max="30" step="1" value="30"><span class="mono">30</span><output for="br" id="br-out">30 Mbps</output></div>
+                      <div class="help">Adapts down automatically on busy networks</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pane-panel" data-panel="general" hidden>
+                  <div class="field"><span class="lbl">Launch at login</span><div class="sw-row"><button class="switch" role="switch" aria-checked="true" aria-label="Launch at login" type="button"></button></div></div>
+                  <div class="field"><span class="lbl">Live stats in menu bar</span><div class="sw-row"><button class="switch" role="switch" aria-checked="false" aria-label="Live stats in menu bar" type="button"></button><span class="help">Shows latency next to the link icon</span></div></div>
+                  <div class="field"><span class="lbl">Preferred transport</span><div><div class="seg js-seg" role="group" aria-label="Preferred transport"><button type="button" aria-pressed="false"><svg class="ic"><use href="#i-usb"/></svg>USB</button><button type="button" aria-pressed="true"><svg class="ic"><use href="#i-wifi-high"/></svg>Wi-Fi</button></div><div class="help">USB is used automatically when a cable is plugged in</div></div></div>
+                </div>
+
+                <div class="pane-panel" data-panel="devices" hidden>
+                  <ul class="mini-list">
+                    <li><svg class="ic"><use href="#i-device-tablet"/></svg><div><div>POCO Pad</div><div class="meta">Paired · Wi-Fi 192.168.0.140 · connected now</div></div><button class="btn btn-ghost btn-sm" type="button">Forget</button></li>
+                    <li><svg class="ic"><use href="#i-device-tablet"/></svg><div><div>Galaxy Tab S9</div><div class="meta">Not paired · Wi-Fi 192.168.0.163</div></div><button class="btn btn-primary btn-sm" type="button">Pair</button></li>
+                  </ul>
+                </div>
+
+                <div class="pane-panel" data-panel="deck" hidden>
+                  <div class="field"><span class="lbl">Shortcuts</span><div class="help" style="margin-top:5px;font-size:13px;color:var(--text-2)">Safari, Music, Notes, Terminal, Figma, Slack</div></div>
+                  <div class="field"><span class="lbl">Media controls</span><div class="sw-row"><button class="switch" role="switch" aria-checked="true" aria-label="Media controls" type="button"></button></div></div>
+                  <div class="field"><span class="lbl">Volume</span><div class="sw-row"><button class="switch" role="switch" aria-checked="true" aria-label="Volume" type="button"></button></div></div>
+                  <div class="field"><span class="lbl">Dock edge</span><div><div class="seg js-seg" role="group" aria-label="Dock edge"><button type="button" aria-pressed="true">Left</button><button type="button" aria-pressed="false">Right</button></div><div class="help">The edge facing your Mac</div></div></div>
+                </div>
+
+                <div class="pane-panel" data-panel="about" hidden>
+                  <div class="about">
+                    <svg class="lm" viewBox="0 0 48 24" aria-hidden="true">
+                      <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+                      <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+                      <line class="cab live" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+                    </svg>
+                    <h4>DroidScreen</h4>
+                    <div class="mono" style="font-size:13px;color:var(--text-2)">Version 0.0.8 · tablet app 0.0.8</div>
+                    <button class="btn btn-ghost btn-sm" type="button">Check for updates</button>
+                  </div>
+                </div>
+              </div>
+              <div class="pane-foot" id="pane-foot">
+                <svg class="ic"><use href="#i-info"/></svg><span class="note">Changes apply on next connection</span>
+                <button class="btn btn-primary" type="button"><svg class="ic"><use href="#i-arrows-clockwise"/></svg>Reconnect now</button>
+              </div>
+            </div>
+          </div>
+        </div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ROW 2 -->
+  <section class="row">
+    <div class="caption"><b>03</b> Android tablet · waiting for a Mac, approval prompt</div>
+    <div class="fit" data-w="1360" data-h="880"><div class="fit-inner" style="width:1360px">
+      <div class="tablet">
+        <div class="screen pair" data-state="prompt" data-transport="wifi">
+          <div class="pair-top">
+            <svg class="lm" viewBox="0 0 48 24" aria-hidden="true">
+              <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+              <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+              <line class="cab wifi" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+            </svg>
+            <span class="brand">DroidScreen</span>
+            <span class="waiting"><span class="live-dot"></span>Waiting for a Mac</span>
+          </div>
+          <div class="identity">
+            <div class="eyebrow">This tablet</div>
+            <h2>POCO Pad</h2>
+            <div class="l1">Ready on Wi-Fi as <span class="mono">192.168.0.140</span></div>
+            <div class="l2"><svg class="ic"><use href="#i-usb"/></svg>or connect a USB cable</div>
+          </div>
+
+          <div class="hero" aria-hidden="true">
+            <svg viewBox="0 0 1088 200">
+              <!-- laptop -->
+              <rect class="dev dev-fill" x="20" y="30" width="190" height="122" rx="10"/>
+              <rect x="34" y="44" width="162" height="94" rx="3" fill="var(--ink)"/>
+              <path class="dev" d="M0 166h230l-14 14H14z"/>
+              <!-- tablet -->
+              <rect class="dev dev-fill" x="870" y="36" width="210" height="132" rx="14"/>
+              <rect x="884" y="50" width="182" height="104" rx="4" fill="var(--ink)"/>
+              <line x1="236" y1="100" x2="852" y2="100" class="cab" pathLength="100"/>
+              <circle class="pulse" cx="244" cy="100" r="6"/>
+              <circle class="pulse" cx="244" cy="100" r="6"/>
+              <circle class="pulse" cx="244" cy="100" r="6"/>
+            </svg>
+            <div class="hero-mid"><svg class="ic"><use href="#i-wifi-high"/></svg>Wi-Fi · waiting</div>
+            <div class="hero-lbl" style="left:-5px;top:198px">Your Mac</div>
+            <div class="hero-lbl" style="left:855px;top:198px">This tablet<span class="mono">192.168.0.140</span></div>
+          </div>
+
+          <div class="steps">
+            <div class="step"><span class="n">1</span><div>Open <b>DroidScreen</b> on your Mac</div></div>
+            <div class="step"><span class="n">2</span><div>Choose <b>“POCO Pad”</b> in the menu bar</div></div>
+            <div class="step"><span class="n">3</span><div><b>Allow</b> the connection here</div></div>
+          </div>
+          <div class="pair-foot"><span>DroidScreen 0.0.8</span><span>Wi-Fi · 5 GHz</span></div>
+
+          <div class="scrim"></div>
+          <div class="approve" role="alertdialog" aria-labelledby="ap-title" aria-describedby="ap-body">
+            <div class="eyebrow">
+              <svg class="lm" viewBox="0 0 48 24" aria-hidden="true">
+                <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+                <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+                <line class="cab wifi" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+              </svg>Connection request · Wi-Fi
+            </div>
+            <h3 id="ap-title"><span class="a">Allow</span><span class="m">“Daniel’s MacBook Pro”?</span></h3>
+            <div class="code">
+              <div class="k">Match code<small>Check it matches your Mac</small></div>
+              <div class="digits" aria-label="Match code 7316"><span>7</span><span>3</span><span>1</span><span>6</span></div>
+            </div>
+            <p class="body" id="ap-body">It will use this tablet as a display and receive your touch and pen input.</p>
+            <div class="btns">
+              <button class="btn btn-ghost" type="button" data-answer="deny">Deny</button>
+              <button class="btn btn-primary" type="button" data-answer="allow">Allow</button>
+            </div>
+            <div class="once">You won't be asked again for this Mac.</div>
+          </div>
+          <button class="replay" type="button">Show request again</button>
+        </div>
+      </div>
+    </div></div>
+  </section>
+
+  <section class="row">
+    <div class="caption"><b>04</b> Android tablet · in-stream overlay, Deck docked to the Mac-facing edge</div>
+    <div class="fit" data-w="1360" data-h="880"><div class="fit-inner" style="width:1360px">
+      <div class="tablet">
+        <div class="screen ovl" data-deck="shown">
+          <div class="desk">
+            <div class="desk-bar">
+              <b>Code</b><span>File</span><span>Edit</span><span>View</span><span>Go</span><span>Window</span>
+              <span class="sp"></span>
+              <span class="mbi"><svg class="lm" viewBox="0 0 48 24" aria-hidden="true" style="color:var(--text)">
+                <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+                <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+                <line class="cab live" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+              </svg><span class="dot"></span></span>
+              <span class="mono" style="font-size:11px">Mon 9 Nov 14:32</span>
+            </div>
+            <div class="dwin editor">
+              <div class="bar"><i></i><i></i><i></i><span>StreamSession.swift — droidscreen-mac</span></div>
+              <div class="ed-body">
+                <div class="ed-tree">
+                  <div class="d">droidscreen-mac</div>
+                  <div>Capture</div>
+                  <div class="on">StreamSession.swift</div>
+                  <div>HEVCEncoder.swift</div>
+                  <div>VirtualDisplay.swift</div>
+                  <div>Transport</div>
+                  <div>WiFiLink.swift</div>
+                  <div>USBLink.swift</div>
+                  <div>MenuBar</div>
+                  <div>PopoverView.swift</div>
+                </div>
+<div class="ed-code"><span class="ln">1</span><span class="k">import</span> ScreenCaptureKit
+<span class="ln">2</span>
+<span class="ln">3</span><span class="k">final class</span> <span class="t">StreamSession</span> {
+<span class="ln">4</span>    <span class="k">private let</span> encoder: <span class="t">HEVCEncoder</span>
+<span class="ln">5</span>    <span class="k">private var</span> targetFPS = <span class="n">60</span>
+<span class="ln">6</span>    <span class="k">private var</span> bitrateCap = <span class="n">30_000_000</span>
+<span class="ln">7</span>
+<span class="ln">8</span>    <span class="c">// Still frames drop to 10 fps to save battery</span>
+<span class="ln">9</span>    <span class="k">func</span> <span class="f">start</span>(on display: <span class="t">SCDisplay</span>) <span class="k">async throws</span> {
+<span class="cur"><span class="ln">10</span>        <span class="k">let</span> config = <span class="t">SCStreamConfiguration</span>()</span><span class="ln">11</span>        config.width = <span class="n">2560</span>
+<span class="ln">12</span>        config.height = <span class="n">1600</span>
+<span class="ln">13</span>        config.minimumFrameInterval = <span class="t">CMTime</span>(value: <span class="n">1</span>, timescale: <span class="n">60</span>)
+<span class="ln">14</span>        <span class="k">try await</span> stream.<span class="f">startCapture</span>()
+<span class="ln">15</span>        log.<span class="f">info</span>(<span class="s">"streaming to \(device.name)"</span>)
+<span class="ln">16</span>    }
+<span class="ln">17</span>}</div>
+              </div>
+            </div>
+            <div class="dwin terminal">
+              <div class="bar"><i></i><i></i><i></i><span>droidscreen — zsh — 92×18</span></div>
+<div class="term-body"><span class="p">daniel@MacBook-Pro</span> droidscreen % <span class="w">./gradlew :app:installDebug</span>
+&gt; Task :app:installDebug
+Installing APK 'app-debug.apk' on 'POCO Pad - 14'
+Installed on 1 device.
+
+BUILD SUCCESSFUL in 6s
+<span class="p">daniel@MacBook-Pro</span> droidscreen % <span class="w">adb logcat -s DroidScreen</span>
+I DroidScreen: decoder hevc 2560x1600 @60
+I DroidScreen: frame 57.2 fps  latency 30 ms
+<span class="caret"></span></div>
+            </div>
+          </div>
+
+          <div class="edge" aria-hidden="true"></div>
+          <button class="handle" type="button" aria-label="Show Deck"><span class="grip"></span><span class="t-wifi" style="display:inline-flex"><svg class="ic"><use href="#i-wifi-high"/></svg></span><span class="t-usb" style="display:inline-flex"><svg class="ic"><use href="#i-usb"/></svg></span></button>
+
+          <aside class="deck" aria-label="Deck">
+            <div class="deck-top">
+              <svg class="lm" viewBox="0 0 48 24" aria-hidden="true">
+                <rect class="dev" x="2.5" y="4.5" width="13" height="9.5" rx="1.5"/><path class="dev" d="M0.8 17.5h16.4"/>
+                <rect class="dev" x="32" y="5" width="15" height="11" rx="2"/>
+                <line class="cab live" x1="18.5" y1="10.8" x2="31" y2="10.8" pathLength="100"/>
+              </svg>
+              <span class="ttl">Deck</span>
+              <span class="chip"><span class="live-dot" style="width:6px;height:6px"></span><span>30 ms · 57 fps ·</span><span class="t-wifi" style="display:inline-flex"><svg class="ic"><use href="#i-wifi-high"/></svg></span><span class="t-usb" style="display:inline-flex"><svg class="ic"><use href="#i-usb"/></svg></span><span class="js-tname">Wi-Fi</span></span>
+            </div>
+            <div>
+              <div class="dk">Apps</div>
+              <div class="apps">
+                <button class="app" type="button"><svg class="ic"><use href="#i-compass"/></svg>Safari</button>
+                <button class="app" type="button"><svg class="ic"><use href="#i-music-notes"/></svg>Music</button>
+                <button class="app" type="button"><svg class="ic"><use href="#i-note-pencil"/></svg>Notes</button>
+                <button class="app" type="button"><svg class="ic"><use href="#i-terminal-window"/></svg>Terminal</button>
+                <button class="app" type="button"><svg class="ic"><use href="#i-pen-nib"/></svg>Figma</button>
+                <button class="app" type="button"><svg class="ic"><use href="#i-chat-circle-dots"/></svg>Slack</button>
+              </div>
+            </div>
+            <div>
+            <div class="dk">Now playing</div>
+            <div class="media">
+              <div class="tr"><b>Midnight City</b><span>M83</span></div>
+              <div class="prog"><i></i></div>
+              <div class="times"><span>2:41</span><span>4:03</span></div>
+              <div class="transport">
+                <button type="button" aria-label="Previous"><svg class="ic"><use href="#i-skip-back"/></svg></button>
+                <button type="button" class="pp" aria-label="Pause" id="pp"><svg class="ic"><use href="#i-pause"/></svg></button>
+                <button type="button" aria-label="Next"><svg class="ic"><use href="#i-skip-forward"/></svg></button>
+              </div>
+            </div>
+            </div>
+            <div>
+              <div class="dk">Volume</div>
+              <div class="vol" id="vol">
+                <button class="mute" type="button" aria-pressed="false" aria-label="Mute" id="mute"><svg class="ic"><use href="#i-speaker-high"/></svg></button>
+                <input type="range" min="0" max="100" value="64" id="vol-in" aria-label="Volume" style="--p:64%">
+                <output id="vol-out">64%</output>
+              </div>
+            </div>
+            <div class="qc">
+              <div class="qc-row"><span class="lbl">Finger</span>
+                <div class="seg js-seg" role="group" aria-label="Finger mode">
+                  <button type="button" aria-pressed="true"><svg class="ic"><use href="#i-hand-pointing"/></svg>Touch</button>
+                  <button type="button" aria-pressed="false"><svg class="ic"><use href="#i-cursor"/></svg>Mouse</button>
+                  <button type="button" aria-pressed="false">Off</button>
+                </div>
+              </div>
+              <div class="qc-row"><span class="lbl">Stylus</span>
+                <div class="seg js-seg" role="group" aria-label="Stylus mode">
+                  <button type="button" aria-pressed="true"><svg class="ic"><use href="#i-pen"/></svg>Native</button>
+                  <button type="button" aria-pressed="false"><svg class="ic"><use href="#i-cursor"/></svg>Mouse</button>
+                </div>
+              </div>
+              <div class="qc-btns">
+                <button class="btn btn-ghost" type="button" aria-pressed="false" id="lock"><svg class="ic"><use href="#i-lock-simple"/></svg>Lock</button>
+                <button class="btn btn-ghost" type="button" id="hide"><svg class="ic"><use href="#i-eye-slash"/></svg>Hide</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div></div>
+  </section>
+</main>
+
+<script>
+(function(){
+  // fit-to-width boards
+  var fits = [].slice.call(document.querySelectorAll('.fit'));
+  function layout(){
+    fits.forEach(function(el){
+      var w = +el.dataset.w, h = +el.dataset.h;
+      var s = Math.min(1, el.clientWidth / w);
+      el.style.height = (h * s) + 'px';
+      el.firstElementChild.style.transform = 'scale(' + s + ')';
+    });
+  }
+  if ('ResizeObserver' in window) { var ro = new ResizeObserver(layout); fits.forEach(function(f){ ro.observe(f); }); }
+  window.addEventListener('resize', layout); layout();
+
+  // sparkline (60 s, 28-36 ms, one spike to 41)
+  var d = [31,30,29,30,32,31,30,29,28,29,30,31,33,32,30,29,30,31,30,29,30,32,34,33,31,30,29,30,31,30,
+           41,36,32,30,29,30,31,30,29,28,29,30,31,32,31,30,29,30,31,33,32,30,29,30,31,30,29,30,31,30];
+  var sv = document.getElementById('spark'), W = 300, H = 34, lo = 26, hi = 43;
+  var y = function(v){ return (H - 2) - (v - lo) / (hi - lo) * (H - 4); };
+  var pts = d.map(function(v,i){ return (i * W / (d.length - 1)).toFixed(1) + ',' + y(v).toFixed(1); }).join(' ');
+  var px = 30 * W / (d.length - 1);
+  sv.innerHTML = '<line class="grid" x1="0" x2="300" y1="' + y(30) + '" y2="' + y(30) + '"/>' +
+    '<polyline class="ln" points="' + pts + '"/>' +
+    '<line x1="' + px + '" x2="' + px + '" y1="' + y(41) + '" y2="34" stroke="var(--warn)" stroke-width="1" vector-effect="non-scaling-stroke" stroke-dasharray="2 2"/>';
+  // spike dot as HTML so it stays round under non-uniform scaling
+  var dot = document.createElement('span');
+  dot.style.cssText = 'position:absolute;width:6px;height:6px;border-radius:50%;background:var(--warn);margin:-3px 0 0 -3px;pointer-events:none';
+  var host = sv.parentNode; host.style.position = 'relative';
+  host.appendChild(dot);
+  function placeDot(){ dot.style.left = (sv.offsetLeft + px / W * sv.clientWidth) + 'px'; dot.style.top = (sv.offsetTop + y(41) / H * sv.clientHeight) + 'px'; }
+  placeDot();
+
+  // segmented controls
+  document.querySelectorAll('.js-seg').forEach(function(g){
+    g.addEventListener('click', function(e){
+      var b = e.target.closest('button'); if (!b) return;
+      g.querySelectorAll('button').forEach(function(x){ x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+    });
+  });
+  // switches
+  document.querySelectorAll('.switch').forEach(function(s){
+    s.addEventListener('click', function(){ s.setAttribute('aria-checked', s.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); });
+  });
+
+  // transport toggle: redraws every live cable + label
+  var CONN = { wifi: 'Wi-Fi · 192.168.0.140 · 5 GHz', usb: 'USB · USB-C cable · 10 Gbps' };
+  var NAME = { wifi: 'Wi-Fi', usb: 'USB' };
+  document.querySelectorAll('[data-tp]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var t = b.dataset.tp;
+      document.body.dataset.transport = t;
+      document.querySelectorAll('[data-tp]').forEach(function(x){ x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+      document.querySelectorAll('.js-tname').forEach(function(n){ n.textContent = NAME[t]; });
+      document.querySelector('.js-conn').textContent = CONN[t];
+    });
+  });
+
+  // settings sidebar
+  var titles = { general:'General', display:'Display', devices:'Devices', deck:'Deck', about:'About' };
+  document.querySelectorAll('.nav-btn').forEach(function(b){
+    b.addEventListener('click', function(){
+      var p = b.dataset.pane;
+      document.querySelectorAll('.nav-btn').forEach(function(x){ x.setAttribute('aria-selected', x === b ? 'true' : 'false'); });
+      document.querySelectorAll('.pane-panel').forEach(function(x){ x.hidden = x.dataset.panel !== p; });
+      document.getElementById('pane-title').textContent = titles[p];
+    });
+  });
+  // pending-change hint on footer
+  var foot = document.getElementById('pane-foot');
+  document.querySelectorAll('.js-dirty').forEach(function(el){
+    el.addEventListener(el.tagName === 'BUTTON' || el.classList.contains('seg') ? 'click' : 'input', function(){ foot.classList.add('dirty'); });
+  });
+  foot.querySelector('.btn').addEventListener('click', function(){ foot.classList.remove('dirty'); });
+  var br = document.getElementById('br'), bro = document.getElementById('br-out');
+  function brPaint(){ br.style.setProperty('--p', ((br.value - 5) / 25 * 100) + '%'); bro.textContent = br.value + ' Mbps'; }
+  br.addEventListener('input', brPaint); brPaint();
+
+  // pairing prompt
+  var pair = document.querySelector('.pair'), status = pair.querySelector('.waiting');
+  pair.querySelectorAll('[data-answer]').forEach(function(b){
+    b.addEventListener('click', function(){
+      pair.dataset.state = 'waiting';
+      status.lastChild.textContent = b.dataset.answer === 'allow' ? 'Connecting to Daniel’s MacBook Pro' : 'Waiting for a Mac';
+    });
+  });
+  pair.querySelector('.replay').addEventListener('click', function(){ pair.dataset.state = 'prompt'; status.lastChild.textContent = 'Waiting for a Mac'; });
+
+  // overlay
+  var ovl = document.querySelector('.ovl');
+  document.getElementById('hide').addEventListener('click', function(){ ovl.dataset.deck = 'hidden'; });
+  ovl.querySelector('.handle').addEventListener('click', function(){ ovl.dataset.deck = 'shown'; });
+  var pp = document.getElementById('pp');
+  pp.addEventListener('click', function(){
+    var playing = pp.getAttribute('aria-label') === 'Pause';
+    pp.setAttribute('aria-label', playing ? 'Play' : 'Pause');
+    pp.querySelector('use').setAttribute('href', playing ? '#i-play' : '#i-pause');
+  });
+  var mute = document.getElementById('mute'), vin = document.getElementById('vol-in'), vout = document.getElementById('vol-out'), vol = document.getElementById('vol');
+  mute.addEventListener('click', function(){
+    var m = mute.getAttribute('aria-pressed') !== 'true';
+    mute.setAttribute('aria-pressed', m); vol.classList.toggle('muted', m);
+    mute.querySelector('use').setAttribute('href', m ? '#i-speaker-x' : '#i-speaker-high');
+    vout.textContent = m ? 'Muted' : vin.value + '%';
+  });
+  vin.addEventListener('input', function(){ vin.style.setProperty('--p', vin.value + '%'); if (mute.getAttribute('aria-pressed') !== 'true') vout.textContent = vin.value + '%'; });
+  var lock = document.getElementById('lock');
+  lock.addEventListener('click', function(){ lock.setAttribute('aria-pressed', lock.getAttribute('aria-pressed') === 'true' ? 'false' : 'true'); });
+})();
+</script>
+</body>
+</html>

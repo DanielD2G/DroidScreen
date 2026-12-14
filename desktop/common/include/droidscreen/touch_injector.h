@@ -3,7 +3,7 @@
  *
  * Translates touch events received from the Android device into
  * local input events. NullTouchInjector is a no-op for platforms
- * that do not support or need touch injection (e.g., macOS).
+ * that do not support or need touch injection.
  */
 
 #pragma once

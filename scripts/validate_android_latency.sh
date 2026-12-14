@@ -9,10 +9,10 @@ RUN_SECONDS="${RUN_SECONDS:-30}"
 # tablet already paired with this Mac (adb is still used for logs/screenshots).
 TRANSPORT="${TRANSPORT:-usb}"
 WIFI_TABLET="${WIFI_TABLET:-}"          # name or id; empty = any paired tablet
-# Fail thresholds for desktop capture -> Android render (real render time
-# from MediaCodec onFrameRendered, clocks aligned with the ping offset).
+# Desktop capture to GL submission, excluding scanout and panel response.
 MAX_P50_MS="${MAX_P50_MS:-35}"
 MAX_P95_MS="${MAX_P95_MS:-45}"
+MIN_SUBMIT_FPS="${MIN_SUBMIT_FPS:-0}"
 VALIDATION_SCENE="${VALIDATION_SCENE:-1}" # 1 = moving window, 0 = static desktop
 # BURST_EVERY=N: move the cursor over the virtual display every N seconds and
 # report the latency of the first frame after each still period ("wake").
@@ -21,7 +21,7 @@ OUT_ROOT="${OUT_ROOT:-/tmp/droidscreen-validation}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT_DIR="$OUT_ROOT/$TRANSPORT-$STAMP"
 APK="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
-BUILD_DIR="${DROIDSCREEN_BUILD_DIR:-$ROOT_DIR/build-macos}"
+BUILD_DIR="${DROIDSCREEN_BUILD_DIR:-$ROOT_DIR/build-macos.noindex}"
 export DROIDSCREEN_BUILD_DIR="$BUILD_DIR"
 BUILT_DESKTOP_APP="$BUILD_DIR/desktop/macos/droidscreen_desktop.app"
 DESKTOP_APP="${DESKTOP_APP:-/Applications/DroidScreen.app}"
@@ -84,17 +84,6 @@ else
   adb install --no-streaming -r "$APK" >/dev/null
   sleep 2
 fi
-
-# Real presentation timing of the video layer from SurfaceFlinger: rows of
-# desired / actual present / ready (ns). desired is what the app passed to
-# releaseOutputBufferAtTime(), so actual - desired is the release -> on-screen
-# time that onFrameRendered can't show on Qualcomm.
-sf_latency() {
-  local name
-  name="$(adb shell dumpsys SurfaceFlinger --list | grep 'SurfaceView\[com.droidscreen.app' \
-    | grep '(BLAST)' | tail -1 | sed -E 's/^RequestedLayerState\{//; s/ parentId=.*$//; s/\}$//')"
-  [[ -n "$name" ]] && adb shell dumpsys SurfaceFlinger --latency "\"$name\"" || true
-}
 
 analyze_png() {
   local file="$1"
@@ -218,25 +207,25 @@ parse_metrics() {
   local log="$1"
   local desktop_log="${2:-}"
   local run_dir="${3:-}"
-  python3 - "$log" "$desktop_log" "$MAX_P50_MS" "$MAX_P95_MS" "$run_dir" <<'PY'
+  python3 - "$log" "$desktop_log" "$MAX_P50_MS" "$MAX_P95_MS" "$run_dir" "$MIN_SUBMIT_FPS" <<'PY'
 import re
 import statistics
 import sys
 
 # One Android line every ~2 s, percentiles over every frame of that window:
-# decode[sync]: fed=N rendered=N err=N | F fed/s R render/s idle=N skip=N |
+# decode[sync]: fed=N submitted=N err=N | F fed/s R submit/s idle=N skip=N |
 #   ring=B bytes N frames Mms dec=N |
-#   cap_render n=N p50=X p95=X p99=X max=X | send_render n=... | recv_render n=... |
-#   clock_unc=Xms rtt=Xms capsend=Xms | cb=N expired=N
+#   cap_submit n=N p50=X p95=X p99=X max=X | send_submit n=... | recv_submit n=... |
+#   clock_unc=Xms rtt=Xms capsend=Xms | texture_releases=N texture_drops=N expired=N
 decode_pattern = re.compile(
-    r"decode\[[^\]]+\]: fed=(\d+) rendered=(\d+) err=(\d+) \| "
-    r"([0-9.]+) fed/s ([0-9.]+) render/s idle=(\d+) skip=(\d+)"
+    r"decode\[[^\]]+\]: fed=(\d+) submitted=(\d+) err=(\d+) \| "
+    r"([0-9.]+) fed/s ([0-9.]+) submit/s idle=(\d+) skip=(\d+)"
 )
 def lat_pattern(name):
     return re.compile(
         name + r" n=(\d+) p50=(-?[0-9.]+) p95=(-?[0-9.]+) p99=(-?[0-9.]+) max=(-?[0-9.]+)"
     )
-lat_patterns = {k: lat_pattern(k) for k in ("cap_render", "send_render", "recv_render")}
+lat_patterns = {k: lat_pattern(k) for k in ("cap_submit", "send_submit", "recv_submit", "send_recv", "submit_gap")}
 ring_pattern = re.compile(r"ring=(\d+) bytes (\d+) frames ([0-9.]+)ms dec=(\d+)")
 clock_pattern = re.compile(r"clock_unc=([0-9.]+)ms rtt=([0-9.]+)ms capsend=([0-9.]+)ms")
 quality_pattern = re.compile(
@@ -246,9 +235,10 @@ quality_pattern = re.compile(
 )
 windows = {k: [] for k in lat_patterns}   # (n, p50, p95, p99, max)
 feed_fps = []
-render_fps = []
+submit_fps = []
 feed_errors = []
 skips = []
+texture_drops = []
 ring_ms = []
 clock_unc = []
 rtt = []
@@ -264,8 +254,11 @@ for line in open(sys.argv[1], errors="ignore"):
         continue
     feed_errors.append(int(d.group(3)))
     feed_fps.append(float(d.group(4)))
-    render_fps.append(float(d.group(5)))
+    submit_fps.append(float(d.group(5)))
     skips.append(int(d.group(7)))
+    drops = re.search(r"texture_drops=(\d+)", line)
+    if drops:
+        texture_drops.append(int(drops.group(1)))
     for k, pat in lat_patterns.items():
         m = pat.search(line)
         if m and int(m.group(1)) > 0:
@@ -341,7 +334,7 @@ if not feed_fps:
 
 out = []
 sums = {k: summary(k) for k in windows}
-for k in ("cap_render", "send_render", "recv_render"):
+for k in lat_patterns:
     s_ = sums[k]
     if s_:
         out.append(
@@ -351,9 +344,11 @@ for k in ("cap_render", "send_render", "recv_render"):
     else:
         out.append(f"{k}_n=0")
 out.append(
-    f"fed_fps_p50={p50(feed_fps):.1f} render_fps_p50={p50(render_fps):.1f}"
+    f"fed_fps_p50={p50(feed_fps):.1f} submit_fps_p50={p50(submit_fps):.1f}"
     f" feed_errors_max={max(feed_errors)} skipped_max={max(skips)}"
 )
+if texture_drops:
+    out.append(f"texture_drops_max={max(texture_drops)}")
 if ring_ms:
     out.append(f"ring_ms_p50={p50(ring_ms):.0f} ring_ms_max={max(ring_ms):.0f}")
 if clock_unc:
@@ -376,7 +371,7 @@ if enc_ms:
     out.append(f"vt_enc_ms_p50={p50(enc_ms):.2f}")
 
 wake = []
-wake_pattern = re.compile(r"wake: gap=\d+ms cap_render=(-?[0-9.]+)ms")
+wake_pattern = re.compile(r"wake: gap=\d+ms cap_submit=(-?[0-9.]+)ms")
 for line in open(sys.argv[1], errors="ignore"):
     w = wake_pattern.search(line)
     if w and float(w.group(1)) >= 0:
@@ -384,31 +379,15 @@ for line in open(sys.argv[1], errors="ignore"):
 if wake:
     out.append(f"wake_n={len(wake)} wake_p50={p50(wake):.1f} wake_max={max(wake):.1f}")
 
-# SurfaceFlinger release -> on-screen (see sf_latency in the shell part).
-import os
-_sf = os.path.join(sys.argv[5], "sf-latency.txt") if len(sys.argv) > 5 and sys.argv[5] else ""
-if _sf and os.path.exists(_sf):
-    rows = set()
-    for l in open(_sf, errors="ignore"):
-        f = l.split()
-        if len(f) == 3 and all(x.isdigit() for x in f):
-            d, a, r = map(int, f)
-            if 0 < d < 2**62 and 0 < a < 2**62:
-                rows.add((d, a))
-    present = sorted((a - d) / 1e6 for d, a in rows)
-    if present:
-        out.append(f"sf_present_n={len(present)} sf_present_p50={p50(present):.1f}"
-                   f" sf_present_p95={present[int(len(present) * 0.95)]:.1f}")
-
-# Event -> render: cursor move (desktop clock) to the tablet's first render
+# Event -> submit: cursor move (desktop clock) to the tablet's first submit
 # after the still period, both on the desktop clock. Covers the whole chain,
 # including the compositor and capture that the per-frame metrics start after.
-import os as _os
-_bursts = _os.path.join(sys.argv[5], "bursts.txt") if len(sys.argv) > 5 and sys.argv[5] else ""
-if _bursts and _os.path.exists(_bursts):
+import os
+_bursts = os.path.join(sys.argv[5], "bursts.txt") if len(sys.argv) > 5 and sys.argv[5] else ""
+if _bursts and os.path.exists(_bursts):
     moves = sorted(int(l.split("=")[1]) for l in open(_bursts) if l.startswith("burst_move_us="))
     evt = []
-    rd_pattern = re.compile(r"wake: gap=\d+ms .* render_desk_us=(-?\d+)")
+    rd_pattern = re.compile(r"wake: gap=\d+ms .* submit_desk_us=(-?\d+)")
     for line in open(sys.argv[1], errors="ignore"):
         m = rd_pattern.search(line)
         if not m or int(m.group(1)) <= 0:
@@ -418,9 +397,8 @@ if _bursts and _os.path.exists(_bursts):
         if prior:
             evt.append((rd - prior[-1]) / 1000.0)
     if evt:
-        out.append(f"evt_render_n={len(evt)} evt_render_p50={p50(evt):.1f} evt_render_max={max(evt):.1f}")
+        out.append(f"evt_submit_n={len(evt)} evt_submit_p50={p50(evt):.1f} evt_submit_max={max(evt):.1f}")
 
-import os
 if len(sys.argv) > 5 and sys.argv[5]:
     try:
         cpu = [float(x) for x in open(os.path.join(sys.argv[5], "cpu.txt")) if x.strip()]
@@ -437,14 +415,23 @@ if len(sys.argv) > 5 and sys.argv[5]:
         pass
 print(" ".join(out))
 
-# Gate: capture -> render needs the desktop's capture time and a clock
+# Gate: capture -> submit needs the desktop's capture time and a clock
 # offset estimate (telemetry v3). Without them there is nothing to gate on.
-gate = sums["cap_render"]
+gate = sums["cap_submit"]
 if not gate:
-    print("metrics=none (no cap_render samples: desktop sent no display_time/clock offset)")
+    print("metrics=none (no cap_submit samples: desktop sent no display_time/clock offset)")
     raise SystemExit(2)
-if (gate["p50"] > float(sys.argv[3]) or gate["p95"] > float(sys.argv[4])
-        or max(feed_errors) > 3):
+checks = [
+    ("cap_submit_p50_ms", gate["p50"], float(sys.argv[3])),
+    ("cap_submit_p95_ms", gate["p95"], float(sys.argv[4])),
+    ("feed_errors", max(feed_errors), 3),
+]
+failed = [f"{name}={value:.1f} > {limit:g}" for name, value, limit in checks if value > limit]
+min_fps = float(sys.argv[6]) if len(sys.argv) > 6 else 0
+if p50(submit_fps) < min_fps:
+    failed.append(f"submit_fps_p50={p50(submit_fps):.1f} < {min_fps:g}")
+if failed:
+    print("Failed checks: " + ", ".join(failed), file=sys.stderr)
     raise SystemExit(3)
 PY
 }
@@ -536,12 +523,12 @@ for run in $(seq 1 "$RUNS"); do
   sleep 2
   adb exec-out screencap -p > "$RUN_DIR/02-active-5s.png"
   analyze_png "$RUN_DIR/02-active-5s.png" > "$RUN_DIR/02-active-5s.analysis"
-  sf_latency >> "$RUN_DIR/sf-latency.txt"
+  adb shell dumpsys SurfaceFlinger > "$RUN_DIR/sf-5s.txt"
 
   sleep 15
   adb exec-out screencap -p > "$RUN_DIR/03-active-20s.png"
   analyze_png "$RUN_DIR/03-active-20s.png" > "$RUN_DIR/03-active-20s.analysis"
-  sf_latency >> "$RUN_DIR/sf-latency.txt"
+  adb shell dumpsys SurfaceFlinger > "$RUN_DIR/sf-20s.txt"
 
   remaining=$((RUN_SECONDS - 20))
   if (( remaining > 0 )); then

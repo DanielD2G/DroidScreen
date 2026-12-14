@@ -40,6 +40,9 @@ void tcp_set_recv_timeout(int fd, int timeout_ms);
  */
 int tcp_recv_exact(int fd, uint8_t *buf, size_t len);
 
+/* Why the last tcp_recv_exact() on the calling thread failed. */
+const char *tcp_last_recv_error(void);
+
 /*
  * Blocking send of exactly `len` bytes from `buf`.
  * Handles partial writes internally.

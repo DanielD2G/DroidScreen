@@ -6,6 +6,7 @@ enable_language(OBJC)
 
 add_executable(droidscreen_desktop MACOSX_BUNDLE
     src/main.mm
+    src/latency/WifiLatency.m
     src/sck_capturer.mm
     src/vt_encoder.mm
     src/virtual_display.mm
@@ -30,7 +31,7 @@ endif()
 if(CMAKE_OSX_DEPLOYMENT_TARGET)
     set(DS_UI_MIN_OS "${CMAKE_OSX_DEPLOYMENT_TARGET}")
 else()
-    set(DS_UI_MIN_OS "12.3")
+    set(DS_UI_MIN_OS "13.0")
 endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(DS_UI_OPT "-Onone" "-g")
@@ -142,6 +143,8 @@ target_link_libraries(droidscreen_desktop PRIVATE
     "-framework UniformTypeIdentifiers"
     "-framework ApplicationServices"
     "-framework SwiftUI"
+    "-framework Security"
+    "-framework ServiceManagement"
 )
 
 # ARC for Objective-C++ files.
@@ -164,6 +167,20 @@ set_source_files_properties(
         COMPILE_FLAGS "-fobjc-arc -fvisibility=default"
 )
 
+# SMAppService launches the signed executable directly out of the bundle.
+set(DS_SERVICE "com.droidscreen.desktop.awdl")
+add_executable(droidscreen_awdl src/latency/daemon.m)
+target_link_libraries(droidscreen_awdl PRIVATE "-framework Foundation" "-framework Security")
+set_source_files_properties(src/latency/daemon.m src/latency/WifiLatency.m PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+set_target_properties(droidscreen_awdl PROPERTIES OUTPUT_NAME "${DS_SERVICE}")
+set_source_files_properties("${DS_SERVICE}.plist" PROPERTIES MACOSX_PACKAGE_LOCATION "Library/LaunchDaemons")
+target_sources(droidscreen_desktop PRIVATE "${DS_SERVICE}.plist")
+add_custom_target(bundle_awdl ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:droidscreen_desktop>/Library/LaunchServices"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:droidscreen_awdl>"
+        "$<TARGET_BUNDLE_CONTENT_DIR:droidscreen_desktop>/Library/LaunchServices/${DS_SERVICE}"
+    DEPENDS droidscreen_awdl droidscreen_desktop
+)
 add_dependencies(droidscreen_desktop droidscreen_mediaremote_mini)
 
 add_custom_command(
@@ -181,3 +198,17 @@ add_custom_command(
     COMMAND chmod +x "$<TARGET_BUNDLE_CONTENT_DIR:droidscreen_desktop>/Resources/mediaremote-mini.pl"
     COMMENT "Bundling MediaRemote helper resources"
 )
+
+# Only the embedded XPC service receives the virtual HID entitlement.
+add_executable(droidscreen_touch src/touch/Service.mm)
+set_target_properties(droidscreen_touch PROPERTIES OUTPUT_NAME DroidScreenTouch)
+set_source_files_properties(src/touch/Service.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(droidscreen_touch PRIVATE droidscreen_protocol
+    "-framework Foundation" "-framework Security" "-framework IOKit")
+set(TOUCH_CONTENTS "$<TARGET_BUNDLE_CONTENT_DIR:droidscreen_desktop>/XPCServices/com.droidscreen.desktop.touch.xpc/Contents")
+add_custom_target(bundle_touch ALL
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${TOUCH_CONTENTS}/MacOS"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/touch/Info.plist" "${TOUCH_CONTENTS}/Info.plist"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:droidscreen_touch>" "${TOUCH_CONTENTS}/MacOS/"
+    DEPENDS droidscreen_touch droidscreen_desktop
+    VERBATIM)

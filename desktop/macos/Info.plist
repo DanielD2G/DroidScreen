@@ -18,6 +18,8 @@
     <array>
         <string>_droidscreen._tcp</string>
     </array>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>CFBundleIconFile</key>

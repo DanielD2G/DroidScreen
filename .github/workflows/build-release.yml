@@ -187,6 +187,7 @@ jobs:
     runs-on: macos-15                         # Apple Silicon (M-series)
     env:
       VERSION: ${{ needs.detect-changes.outputs.version_macos }}
+      DROIDSCREEN_BUILD_DIR: ${{ github.workspace }}/build-macos
       DROIDSCREEN_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
       HAS_SIGNING_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.MACOS_CODESIGN_IDENTITY != '' }}
       MACOS_KEYCHAIN_PW: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || github.run_id }}
@@ -235,7 +236,7 @@ jobs:
           # Sign the adb binary first, then re-sign the full bundle.
           # Adding a new binary invalidates the previous signature.
           codesign --force --sign "$IDENTITY" "$APP/Contents/Resources/adb/adb" || true
-          codesign --force --deep --sign "$IDENTITY" \
+          codesign --force --sign "$IDENTITY" \
             --entitlements desktop/macos/DroidScreen.entitlements \
             "$APP"
 

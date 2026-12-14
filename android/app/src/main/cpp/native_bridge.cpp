@@ -31,9 +31,11 @@
 
 #include "tcp_server.h"
 #include "decoder.h"
+#include "front_buffer_slot.h"
 #include "ring_buffer.h"
 #include "ds_clock.h"
 #include "outbound.h"
+#include "session_log.h"
 #include "mouse_sender.h"
 #include "pen_sender.h"
 #include "touch_sender.h"
@@ -121,9 +123,7 @@ static void decoder_wakeup_cb(void* /*userdata*/) {
     wake_decode_thread();
 }
 
-static void decoder_released_cb(void* userdata, int64_t pts_us, bool rendered);
-static void decoder_frame_rendered_cb(void* userdata, int64_t pts_us,
-                                      int64_t system_nano);
+static int64_t reserve_output(int64_t pts_us, bool submit);
 
 /* ---- Global state ---- */
 static std::atomic<bool> g_running{false};
@@ -142,29 +142,32 @@ static std::atomic<bool>     g_h264_constraints_only_sps{false};
 
 /* ---- Stats tracking (read from JNI, written from recv/decode threads) ---- */
 static std::atomic<uint64_t> g_stats_bytes_received{0};
-static std::atomic<uint64_t> g_stats_frames_rendered{0};   /* releases with render=true */
+static std::atomic<uint64_t> g_stats_frames_submitted{0};   /* GL submissions */
 static std::atomic<uint64_t> g_stats_frames_fed{0};
 static std::atomic<uint64_t> g_stats_feed_errors{0};
 static std::atomic<int64_t>  g_stats_last_frame_arrival_us{0};
 static std::atomic<int64_t>  g_stats_frame_jitter_us{0};
 static std::atomic<uint64_t> g_stats_frames_skipped{0};
+static std::atomic<bool> g_awdl_paused{false};
+static std::atomic<int64_t> g_send_recv_p95_us{0};
 static std::atomic<uint64_t> g_stats_idle_frames{0};
-static std::atomic<uint64_t> g_stats_render_callbacks{0};
+static std::atomic<uint64_t> g_stats_texture_releases{0};
+static std::atomic<uint64_t> g_stats_texture_drops{0};
 /* Latest telemetry values (per frame, not smoothed). */
 static std::atomic<int64_t>  g_stats_desktop_capture_to_send_us{0};
 static std::atomic<int64_t>  g_stats_video_rtt_us{0};
 static std::atomic<uint32_t> g_stats_clock_uncertainty_us{0};
 /* p50 of the last ~2 s window (0 = no samples), for the stats UI. */
-static std::atomic<int64_t>  g_stats_cap_render_p50_us{0};
-static std::atomic<int64_t>  g_stats_send_render_p50_us{0};
-static std::atomic<int64_t>  g_stats_recv_render_p50_us{0};
+static std::atomic<int64_t>  g_stats_cap_submit_p50_us{0};
+static std::atomic<int64_t>  g_stats_send_submit_p50_us{0};
+static std::atomic<int64_t>  g_stats_recv_submit_p50_us{0};
 
 /* ---- Pending frame telemetry ----
  * One entry per fed (non-config) frame, keyed by its unique PTS:
  *   FED      -> fed to MediaCodec, output not released yet
- *   RELEASED -> released with render=true, waiting for onFrameRendered
+ *   RELEASED -> released with render=true, waiting for GL submission
  * Released with render=false, or rendered, frees the entry. Entries whose
- * output never came back (decoder dropped it) or whose render callback never
+ * output never came back (decoder dropped it) or whose GL submission never
  * arrived (callbacks may be missing) are expired by age. */
 enum : uint8_t { PT_FREE = 0, PT_FED = 1, PT_RELEASED = 2 };
 
@@ -179,23 +182,30 @@ typedef struct {
 
 #define PENDING_TELEMETRY_CAP 64
 static constexpr int64_t kPendingFedMaxAgeUs   = 2000000;  /* output never released */
-static constexpr int64_t kPendingRenderWaitUs  = 1000000;  /* render callback missing */
 static PendingFrameTelemetry g_pending_telemetry[PENDING_TELEMETRY_CAP];
 static std::mutex g_pending_telemetry_mutex;
+static FrontBufferSlot g_texture;
+// Image currently owned by the GL thread. A newer acquisition replaces
+// this image if the GPU was still writing into the previous front buffer.
+static int64_t g_acquired_ns = 0;
+static int64_t g_acquired_pts = 0;
 static uint64_t g_pending_expired = 0;     /* guarded: lost outputs / callbacks */
 static std::atomic<uint32_t> g_decoder_inflight{0};  /* FED entries */
 
 /* ---- Per-frame latency samples for the current log window (all frames,
- * no smoothing). Filled by the render callback, swapped out by the logger. */
+ * no smoothing). Filled by the GL submission, swapped out by the logger. */
 typedef struct {
-    std::vector<int32_t> cap_render_us;   /* desktop capture    -> Android render */
-    std::vector<int32_t> send_render_us;   /* desktop send start -> Android render */
-    std::vector<int32_t> recv_render_us;   /* Android receive   -> Android render */
+    std::vector<int32_t> send_recv_us;  /* desktop send start -> complete packet */
+    std::vector<int32_t> submit_gap_us;  /* consecutive active frames */
+    std::vector<int32_t> cap_submit_us;   /* desktop capture    -> GL submission */
+    std::vector<int32_t> send_submit_us;   /* desktop send start -> GL submission */
+    std::vector<int32_t> recv_submit_us;   /* Android receive   -> GL submission */
     std::vector<int32_t> recv_feed_us;     /* receive -> queued into MediaCodec */
     std::vector<int32_t> feed_out_us;      /* queued -> output released (decode) */
-    std::vector<int32_t> out_render_us;    /* output released -> render timestamp */
+    std::vector<int32_t> out_submit_us;    /* output released -> GL submission */
 } LatencyWindow;
 static LatencyWindow g_lat_window;
+static int64_t g_last_submit_us = 0;  // guarded by g_lat_mutex
 static std::mutex    g_lat_mutex;
 
 /* ---- Receiver backlog (ring time budget) ---- */
@@ -293,6 +303,7 @@ static void enter_recovery(uint64_t seq, bool config_lost, const char* why) {
         if (!g_recovering) {
             g_recovering = true;
             g_recovery_start_us = now_us();
+            session_log("stream damaged (%s), waiting for a keyframe", why);
         }
         if (seq > g_loss_seq) g_loss_seq = seq;
         /* Only a lost config packet requires fresh parameter sets: the decoder
@@ -334,8 +345,8 @@ static void on_packet_fed(uint64_t seq, bool is_config, bool is_keyframe) {
     if (is_keyframe && g_config_since_loss) {
         g_recovering = false;
         g_recovering_hint.store(false, std::memory_order_release);
-        LOGI("recovered at keyframe (rx_seq=%llu) after %.0f ms",
-             (unsigned long long)seq, (now_us() - g_recovery_start_us) / 1000.0);
+        session_log("recovered at keyframe (rx_seq=%llu) after %.0f ms",
+                    (unsigned long long)seq, (now_us() - g_recovery_start_us) / 1000.0);
     }
 }
 
@@ -390,11 +401,8 @@ static bool choose_decoder_for_stream(uint8_t codec_mask, uint16_t width,
     memset(out, 0, sizeof(*out));
 
     if (!g_jvm || !g_codecSelectorClass || !g_chooseDecoderForNative) {
-        LOGW("choose_decoder: Kotlin selector unavailable, using H.264 fallback");
-        out->codec_id = DS_CODEC_H264;
-        snprintf(out->mime, sizeof(out->mime), "%s", "video/avc");
-        out->valid = true;
-        return true;
+        LOGE("choose_decoder: Kotlin selector unavailable");
+        return false;
     }
 
     JNIEnv* env = nullptr;
@@ -442,7 +450,7 @@ static bool choose_decoder_for_stream(uint8_t codec_mask, uint16_t width,
             ? env->GetStringUTFChars(decoder_name, nullptr) : nullptr;
 
         snprintf(out->mime, sizeof(out->mime), "%s",
-                 mime_chars ? mime_chars : "video/avc");
+                 mime_chars ? mime_chars : "");
         snprintf(out->codec_name, sizeof(out->codec_name), "%s",
                  name_chars ? name_chars : "");
 
@@ -452,7 +460,7 @@ static bool choose_decoder_for_stream(uint8_t codec_mask, uint16_t width,
         if (mime) env->DeleteLocalRef(mime);
         env->DeleteLocalRef(choice);
 
-        out->valid = true;
+        out->valid = out->mime[0] && out->codec_name[0];
     }
 
     if (did_attach) {
@@ -510,7 +518,7 @@ static void patch_h264_config_for_decoder(uint8_t* video_data,
  * Notify Java about native connection status change.
  * Safe to call from any thread — attaches/detaches JNI as needed.
  */
-static void notify_status(int status) {
+static void notify_status(int status, bool wifi = false) {
     if (!g_jvm || !g_activity || !g_onStatusChanged) return;
 
     JNIEnv* env = nullptr;
@@ -528,7 +536,7 @@ static void notify_status(int status) {
         return;
     }
 
-    env->CallVoidMethod(g_activity, g_onStatusChanged, (jint)status);
+    env->CallVoidMethod(g_activity, g_onStatusChanged, (jint)status, (jboolean)wifi);
 
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
@@ -732,8 +740,8 @@ static bool run_wireless_hello(int fd) {
     ds_hello_resp_t resp;
     memset(&resp, 0, sizeof(resp));
     resp.status = authorize_desktop(hello, resp.token) ? DS_HELLO_ACCEPTED : DS_HELLO_REJECTED;
-    LOGI("hello: desktop '%s' %s", hello.name,
-         resp.status == DS_HELLO_ACCEPTED ? "accepted" : "rejected");
+    session_log("hello: desktop '%s' %s", hello.name,
+                resp.status == DS_HELLO_ACCEPTED ? "accepted" : "rejected");
 
     /* One message = one tcp_send_all() (see g_send_mutex in tcp_server.cpp). */
     uint8_t wire[DS_HEADER_SIZE + DS_HELLO_RESP_SIZE];
@@ -838,8 +846,8 @@ static void* recv_thread_func(void* /*arg*/) {
             g_client_fd = -1;
             continue;
         }
-        LOGI("recv_thread: handshake req: %ux%u @ %u fps, codec=%u, interval=%u us",
-             req.width, req.height, req.fps, req.codec, req.frame_interval_us);
+        session_log("handshake: %ux%u @ %u fps, codec=%u",
+                    req.width, req.height, req.fps, req.codec);
 
         uint8_t codec_mask = req.reserved[0];
         if (codec_mask == 0) {
@@ -859,12 +867,6 @@ static void* recv_thread_func(void* /*arg*/) {
         NativeDecoderSelection selection;
         if (!choose_decoder_for_stream(codec_mask, req.width, req.height,
                                        req.fps, &selection)) {
-            LOGW("recv_thread: decoder choice failed for mask=0x%02x; trying H.264 fallback",
-                 codec_mask);
-            choose_decoder_for_stream(DS_CODEC_CAP_H264, req.width, req.height,
-                                      req.fps, &selection);
-        }
-        if (!selection.valid) {
             LOGE("recv_thread: no usable decoder for stream");
             notify_status(STATUS_ERROR);
             tcp_close(g_client_fd);
@@ -882,39 +884,10 @@ static void* recv_thread_func(void* /*arg*/) {
                                    selection.codec_name, &selection.hints);
         if (g_decoder) {
             decoder_set_wakeup(g_decoder, decoder_wakeup_cb, nullptr);
-            decoder_set_output_callbacks(g_decoder, decoder_released_cb,
-                                         decoder_frame_rendered_cb, nullptr);
-            if (decoder_configure(g_decoder, req.width, req.height,
-                                  req.fps) != 0) {
-                LOGW("recv_thread: selected decoder failed; trying H.264 fallback");
+            decoder_set_output(g_decoder, reserve_output);
+            if (decoder_configure(g_decoder, req.width, req.height, req.fps) != 0) {
                 decoder_destroy(g_decoder);
                 g_decoder = nullptr;
-
-                NativeDecoderSelection fallback;
-                if (selection.codec_id != DS_CODEC_H264 &&
-                        choose_decoder_for_stream(DS_CODEC_CAP_H264,
-                                                  req.width, req.height,
-                                                  req.fps, &fallback)) {
-                    selection = fallback;
-                    g_decoder = decoder_create(g_window, selection.mime,
-                                               selection.codec_name,
-                                               &selection.hints);
-                    if (g_decoder) {
-                        decoder_set_wakeup(g_decoder, decoder_wakeup_cb, nullptr);
-                        decoder_set_output_callbacks(g_decoder, decoder_released_cb,
-                                                     decoder_frame_rendered_cb,
-                                                     nullptr);
-                    }
-                }
-
-                if (!g_decoder ||
-                        decoder_configure(g_decoder, req.width, req.height,
-                                          req.fps) != 0) {
-                    if (g_decoder) {
-                        decoder_destroy(g_decoder);
-                        g_decoder = nullptr;
-                    }
-                }
             }
         }
 
@@ -969,6 +942,14 @@ static void* recv_thread_func(void* /*arg*/) {
         }
         LOGI("recv_thread: handshake complete");
 
+        /* The desktop pings every second and re-sends idle frames, so a
+         * silent socket means a dead peer. macOS can drop a live Wi-Fi
+         * socket without sending a RST (Local Network policy reset when apps
+         * are installed or a VPN changes); without a timeout we would sit on
+         * it for about a minute while the desktop's reconnect waits behind
+         * it in the listen queue. */
+        tcp_set_recv_timeout(g_client_fd, 3000);
+
         /* Only now let the decode thread run: its first act is a keyframe
          * request, and the desktop expects HANDSHAKE_RESP as the first message. */
         reset_recovery_for_session();
@@ -981,33 +962,45 @@ static void* recv_thread_func(void* /*arg*/) {
         g_decode_cv.notify_one();
 
         /* Notify Java: connected and streaming */
-        notify_status(STATUS_CONNECTED);
+        notify_status(STATUS_CONNECTED, !is_loopback);
 
         /* Receive byte-rate over ~500 ms windows (backlog time budget). */
         int64_t rate_window_start_us = now_us();
         uint64_t rate_window_bytes = 0;
 
+        /* For the session log line when this connection ends. */
+        const int64_t session_start_us = now_us();
+        int64_t last_rx_us = session_start_us;
+        uint64_t session_bytes = 0;
+        char end_reason[200];
+        snprintf(end_reason, sizeof(end_reason), "app stopping");
+        session_log("streaming");
+
         /* ---- Message loop ---- */
         while (g_running.load(std::memory_order_acquire)) {
             /* Read message header */
             if (tcp_recv_exact(g_client_fd, hdr_buf, DS_HEADER_SIZE) != 0) {
-                LOGW("recv_thread: connection closed or error reading header");
+                snprintf(end_reason, sizeof(end_reason), "%s", tcp_last_recv_error());
                 break;
             }
             ds_header_deserialize(hdr_buf, &hdr);
 
             if (hdr.length > MAX_WIRE_VIDEO_PAYLOAD_SIZE) {
-                LOGE("recv_thread: payload too large: %u", hdr.length);
+                snprintf(end_reason, sizeof(end_reason),
+                         "payload too large (%u bytes): stream out of sync", hdr.length);
                 break;
             }
 
             /* Read payload */
             if (hdr.length > 0) {
                 if (tcp_recv_exact(g_client_fd, payload_buf, hdr.length) != 0) {
-                    LOGW("recv_thread: connection closed or error reading payload");
+                    snprintf(end_reason, sizeof(end_reason), "mid-message: %s",
+                             tcp_last_recv_error());
                     break;
                 }
             }
+            last_rx_us = now_us();
+            session_bytes += DS_HEADER_SIZE + hdr.length;
 
             switch (hdr.type) {
                 case DS_MSG_VIDEO_FRAME: {
@@ -1113,7 +1106,8 @@ static void* recv_thread_func(void* /*arg*/) {
 
                 case DS_MSG_CONTROL: {
                     if (hdr.length > 0 && payload_buf[0] == DS_CTRL_DISCONNECT) {
-                        LOGI("recv_thread: received disconnect control");
+                        snprintf(end_reason, sizeof(end_reason),
+                                 "desktop asked to disconnect");
                         goto end_message_loop;
                     }
                     break;
@@ -1155,7 +1149,14 @@ static void* recv_thread_func(void* /*arg*/) {
     end_message_loop:
 
         /* ---- Cleanup between sessions ---- */
-        LOGI("recv_thread: client disconnected, cleaning up for reconnection");
+        {
+            const int64_t end_us = now_us();
+            const int64_t secs = (end_us - session_start_us) / 1000000;
+            session_log("disconnected after %lldm %02llds: %s | last data %.1f s earlier, "
+                        "%.1f MB received",
+                        (long long)(secs / 60), (long long)(secs % 60), end_reason,
+                        (end_us - last_rx_us) / 1e6, session_bytes / 1e6);
+        }
 
         /* No more input/backlog messages for this connection. */
         outbound_set_session(-1);
@@ -1183,27 +1184,29 @@ static void* recv_thread_func(void* /*arg*/) {
         clear_pending_telemetry();
         {
             std::lock_guard<std::mutex> lock(g_lat_mutex);
-            g_lat_window.cap_render_us.clear();
-            g_lat_window.send_render_us.clear();
-            g_lat_window.recv_render_us.clear();
+            g_lat_window = {};
+            g_last_submit_us = 0;
         }
 
         /* Reset stats for next session */
         g_stats_bytes_received.store(0, std::memory_order_relaxed);
-        g_stats_frames_rendered.store(0, std::memory_order_relaxed);
+        g_stats_frames_submitted.store(0, std::memory_order_relaxed);
         g_stats_frames_fed.store(0, std::memory_order_relaxed);
         g_stats_feed_errors.store(0, std::memory_order_relaxed);
         g_stats_last_frame_arrival_us.store(0, std::memory_order_relaxed);
         g_stats_frame_jitter_us.store(0, std::memory_order_relaxed);
         g_stats_frames_skipped.store(0, std::memory_order_relaxed);
+        g_awdl_paused.store(false);
+        g_send_recv_p95_us.store(0);
         g_stats_idle_frames.store(0, std::memory_order_relaxed);
-        g_stats_render_callbacks.store(0, std::memory_order_relaxed);
+        g_stats_texture_drops.store(0, std::memory_order_relaxed);
+        g_stats_texture_releases.store(0, std::memory_order_relaxed);
         g_stats_desktop_capture_to_send_us.store(0, std::memory_order_relaxed);
         g_stats_video_rtt_us.store(0, std::memory_order_relaxed);
         g_stats_clock_uncertainty_us.store(0, std::memory_order_relaxed);
-        g_stats_cap_render_p50_us.store(0, std::memory_order_relaxed);
-        g_stats_send_render_p50_us.store(0, std::memory_order_relaxed);
-        g_stats_recv_render_p50_us.store(0, std::memory_order_relaxed);
+        g_stats_cap_submit_p50_us.store(0, std::memory_order_relaxed);
+        g_stats_send_submit_p50_us.store(0, std::memory_order_relaxed);
+        g_stats_recv_submit_p50_us.store(0, std::memory_order_relaxed);
         g_recv_rate_Bps.store(0, std::memory_order_relaxed);
         g_next_pts_us.store(0, std::memory_order_relaxed);
         g_active_codec_id.store(DS_CODEC_H264, std::memory_order_relaxed);
@@ -1242,7 +1245,7 @@ static void store_pending_telemetry(int64_t pts_us,
         if (e->state == PT_FED && now - e->stamp_us > kPendingFedMaxAgeUs) {
             pending_free_locked(e);
             g_pending_expired++;
-        } else if (e->state == PT_RELEASED && now - e->stamp_us > kPendingRenderWaitUs) {
+        } else if (e->state == PT_RELEASED && now - e->stamp_us > FrontBufferSlot::timeout_us) {
             pending_free_locked(e);
             g_pending_expired++;
         }
@@ -1286,6 +1289,8 @@ static void clear_pending_telemetry() {
     for (size_t i = 0; i < PENDING_TELEMETRY_CAP; i++) {
         g_pending_telemetry[i].state = PT_FREE;
     }
+    g_texture.reset();
+    g_acquired_ns = 0;
     g_pending_expired = 0;
     g_decoder_inflight.store(0, std::memory_order_relaxed);
 }
@@ -1293,6 +1298,9 @@ static void clear_pending_telemetry() {
 /* Successful feed of a non-config frame: latest desktop-side telemetry. */
 static void record_fed_frame(const AndroidFrameTelemetry* meta) {
     if (!meta || meta->telemetry.sequence == 0) return;
+    bool paused = (meta->telemetry.flags & DS_VIDEO_TELEMETRY_FLAG_AWDL_PAUSED) != 0;
+    if (g_awdl_paused.exchange(paused, std::memory_order_relaxed) != paused)
+        LOGI("Wi-Fi: desktop AWDL pause confirmed=%d", paused);
     if (meta->telemetry.flags & DS_VIDEO_TELEMETRY_FLAG_IDLE) {
         g_stats_idle_frames.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1303,23 +1311,28 @@ static void record_fed_frame(const AndroidFrameTelemetry* meta) {
                                        std::memory_order_relaxed);
 }
 
-/* Every output release (sync: output thread, async: decode thread). The
- * rendered-FPS counter lives here: render callbacks can be batched or missing. */
-static void decoder_released_cb(void* /*userdata*/, int64_t pts_us, bool rendered) {
-    if (rendered) {
-        g_stats_frames_rendered.fetch_add(1, std::memory_order_relaxed);
-    }
+static int64_t reserve_output(int64_t pts_us, bool submit) {
     std::lock_guard<std::mutex> lock(g_pending_telemetry_mutex);
-    PendingFrameTelemetry* e = find_pending_locked(pts_us);
-    if (!e) return;
-    if (!rendered) {
-        pending_free_locked(e);          /* dropped by render-queue-depth=1 */
-    } else if (e->state == PT_FED) {
+    const int64_t now = now_us();
+    auto *e = find_pending_locked(pts_us);
+    if (!submit) {
+        g_texture.cancel(pts_us);
+        if (e) pending_free_locked(e);
+        return 0;
+    }
+    const int64_t timestamp = g_texture.reserve(pts_us, now);
+    if (!timestamp) {
+        if (e) pending_free_locked(e);
+        g_stats_texture_drops.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    if (e && e->state == PT_FED) {
         g_decoder_inflight.fetch_sub(1, std::memory_order_relaxed);
         e->state = PT_RELEASED;
-        e->stamp_us = now_us();
-        e->released_us = e->stamp_us;
+        e->stamp_us = e->released_us = now;
     }
+    g_stats_texture_releases.fetch_add(1, std::memory_order_relaxed);
+    return timestamp;
 }
 
 static int64_t clamp_sample(int64_t us) {
@@ -1328,67 +1341,92 @@ static int64_t clamp_sample(int64_t us) {
     return us;
 }
 
-/* onFrameRendered (NDK internal thread): the frame reached the display at
- * system_nano (CLOCK_MONOTONIC, same clock as now_us()). */
-static void decoder_frame_rendered_cb(void* /*userdata*/, int64_t pts_us,
-                                      int64_t system_nano) {
-    g_stats_render_callbacks.fetch_add(1, std::memory_order_relaxed);
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_droidscreen_app_DisplayRenderer_acquired(JNIEnv*, jobject, jlong timestamp) {
+    std::lock_guard<std::mutex> lock(g_pending_telemetry_mutex);
+    int64_t pts_us;
+    if (!g_texture.complete(timestamp, pts_us)) return JNI_FALSE;
+    if (g_acquired_ns) {
+        auto *old = find_pending_locked(g_acquired_pts);
+        if (old) pending_free_locked(old);
+        g_stats_texture_drops.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_acquired_ns = timestamp;
+    g_acquired_pts = pts_us;
+    return JNI_TRUE;
+}
 
+// GL flush is a submission timestamp, never a physical presentation time.
+extern "C" JNIEXPORT void JNICALL
+Java_com_droidscreen_app_DisplayRenderer_submitted(JNIEnv*, jobject, jlong timestamp,
+                                                  jlong system_nano) {
     AndroidFrameTelemetry meta;
     int64_t fed_us = 0, released_us = 0;
     {
         std::lock_guard<std::mutex> lock(g_pending_telemetry_mutex);
-        PendingFrameTelemetry* e = find_pending_locked(pts_us);
-        if (!e) return;
+        if (!g_acquired_ns || g_acquired_ns != timestamp) return;
+        g_acquired_ns = 0;
+        const int64_t pts_us = g_acquired_pts;
+        g_stats_frames_submitted.fetch_add(1, std::memory_order_relaxed);
+        auto *e = find_pending_locked(pts_us);
+        if (!e || e->state != PT_RELEASED) return;
         meta = e->meta;
         fed_us = e->fed_us;
         released_us = e->released_us;
         pending_free_locked(e);
     }
-    if (meta.telemetry.flags & DS_VIDEO_TELEMETRY_FLAG_IDLE) return;
+    if (meta.telemetry.flags & DS_VIDEO_TELEMETRY_FLAG_IDLE) {
+        std::lock_guard<std::mutex> lock(g_lat_mutex);
+        g_last_submit_us = 0;
+        return;
+    }
 
-    const int64_t render_us = system_nano / 1000;
+    const int64_t submit_us = system_nano / 1000;
     const ds_video_telemetry_t& t = meta.telemetry;
     const bool clock_ok = t.clock_uncertainty_us > 0;
-    const int64_t recv_render = render_us - meta.recv_us;
-    int64_t cap_render = -1;
-    int64_t send_render = -1;
+    const int64_t recv_submit = submit_us - meta.recv_us;
+    int64_t cap_submit = -1;
+    int64_t send_submit = -1;
     if (clock_ok && t.display_time_us != 0) {
-        cap_render = render_us - (t.display_time_us + t.clock_offset_us);
+        cap_submit = submit_us - (t.display_time_us + t.clock_offset_us);
     }
     if (clock_ok && t.desktop_send_us != 0) {
-        send_render = render_us - (t.desktop_send_us + t.clock_offset_us);
+        send_submit = submit_us - (t.desktop_send_us + t.clock_offset_us);
     }
 
     {
         std::lock_guard<std::mutex> lock(g_lat_mutex);
-        g_lat_window.recv_render_us.push_back((int32_t)clamp_sample(recv_render));
+        if (g_last_submit_us > 0 && submit_us > g_last_submit_us)
+            g_lat_window.submit_gap_us.push_back((int32_t)clamp_sample(submit_us - g_last_submit_us));
+        g_last_submit_us = submit_us;
+        g_lat_window.recv_submit_us.push_back((int32_t)clamp_sample(recv_submit));
         if (fed_us > 0 && released_us > 0) {
             g_lat_window.recv_feed_us.push_back((int32_t)clamp_sample(fed_us - meta.recv_us));
             g_lat_window.feed_out_us.push_back((int32_t)clamp_sample(released_us - fed_us));
-            g_lat_window.out_render_us.push_back((int32_t)clamp_sample(render_us - released_us));
+            g_lat_window.out_submit_us.push_back((int32_t)clamp_sample(submit_us - released_us));
         }
-        if (cap_render != -1) {
-            g_lat_window.cap_render_us.push_back((int32_t)clamp_sample(cap_render));
+        if (cap_submit != -1) {
+            g_lat_window.cap_submit_us.push_back((int32_t)clamp_sample(cap_submit));
         }
-        if (send_render != -1) {
-            g_lat_window.send_render_us.push_back((int32_t)clamp_sample(send_render));
+        if (send_submit != -1) {
+            g_lat_window.send_recv_us.push_back((int32_t)clamp_sample(send_submit - recv_submit));
+            g_lat_window.send_submit_us.push_back((int32_t)clamp_sample(send_submit));
         }
     }
 
     /* "Wake" latency: first real frame after the screen sat still. This is
      * what typing into an idle editor feels like. */
-    static std::atomic<int64_t> last_real_render_us{0};
-    int64_t last = last_real_render_us.exchange(render_us, std::memory_order_relaxed);
-    if (last > 0 && render_us - last > 500000) {
-        /* render_desk_us: the render time on the desktop clock, so a test can
+    static std::atomic<int64_t> last_real_submit_us{0};
+    int64_t last = last_real_submit_us.exchange(submit_us, std::memory_order_relaxed);
+    if (last > 0 && submit_us - last > 500000) {
+        /* submit_desk_us: the render time on the desktop clock, so a test can
          * subtract the moment it caused the change (e.g. a cursor move). */
-        LOGI("wake: gap=%lldms cap_render=%.1fms send_render=%.1fms recv_render=%.1fms render_desk_us=%lld",
-             (long long)((render_us - last) / 1000),
-             cap_render != -1 ? cap_render / 1000.0 : -1.0,
-             send_render != -1 ? send_render / 1000.0 : -1.0,
-             recv_render / 1000.0,
-             (long long)(clock_ok ? render_us - t.clock_offset_us : -1));
+        LOGI("wake: gap=%lldms cap_submit=%.1fms send_submit=%.1fms recv_submit=%.1fms submit_desk_us=%lld",
+             (long long)((submit_us - last) / 1000),
+             cap_submit != -1 ? cap_submit / 1000.0 : -1.0,
+             send_submit != -1 ? send_submit / 1000.0 : -1.0,
+             recv_submit / 1000.0,
+             (long long)(clock_ok ? submit_us - t.clock_offset_us : -1));
     }
 }
 
@@ -1526,11 +1564,11 @@ static void* decode_thread_func(void* /*arg*/) {
         return nullptr;
     }
 
-    int32_t held_async_input_idx = -1;
+    int32_t held_input_idx = -1;
     int64_t last_log_us = now_us();
     uint64_t last_log_fed = 0;
-    uint64_t last_log_rendered = 0;
-    uint64_t last_log_cb = 0;
+    uint64_t last_log_submitted = 0;
+    uint64_t last_log_releases = 0;
 
     while (g_running.load(std::memory_order_acquire)) {
         /* Park between sessions; the recv thread waits for g_decode_parked
@@ -1540,7 +1578,7 @@ static void* decode_thread_func(void* /*arg*/) {
             if (!g_decoder_configured.load(std::memory_order_acquire)) {
                 if (!g_decode_parked) {
                     g_decode_parked = true;
-                    held_async_input_idx = -1;
+                    held_input_idx = -1;
                     g_park_cv.notify_all();
                 }
                 g_decode_cv.wait_for(lock, std::chrono::milliseconds(100), [] {
@@ -1551,8 +1589,8 @@ static void* decode_thread_func(void* /*arg*/) {
                     /* New session: fresh counters for the log window. */
                     last_log_us = now_us();
                     last_log_fed = 0;
-                    last_log_rendered = 0;
-                    last_log_cb = 0;
+                    last_log_submitted = 0;
+                    last_log_releases = 0;
                 }
                 continue;
             }
@@ -1573,23 +1611,22 @@ static void* decode_thread_func(void* /*arg*/) {
         /* ---- 2. Feed NALs from ring buffer ---- */
         while (decode_active()) {
             backlog_tick();  /* a long burst must not starve the 10 Hz report */
-            int32_t input_idx = -1;
-            if (is_async) {
-                input_idx = held_async_input_idx;
-                if (input_idx >= 0) {
-                    held_async_input_idx = -1;
-                } else {
-                    input_idx = decoder_pop_input(decoder);
-                }
-                if (input_idx < 0) break;  /* no input buffer available */
+            // Reserve one input while the network is between frames. Never
+            // wait on MediaCodec until a complete access unit is available.
+            int32_t input_idx = held_input_idx;
+            held_input_idx = -1;
+            if (input_idx < 0) {
+                input_idx = is_async ? decoder_pop_input(decoder)
+                                     : decoder_dequeue_input(decoder, 0);
+                if (is_async && input_idx < 0) break;
             }
 
             size_t msg_len = ring_buffer_read_message(
                 g_ring_buf, nal_buf, MAX_VIDEO_MSG_SIZE);
             if (msg_len < INTERNAL_VIDEO_HEADER_SIZE + 1) {
-                /* Keep a dequeued async input buffer for the next real NAL.
+                /* Keep a dequeued input buffer for the next real NAL.
                  * Queueing empty buffers adds avoidable MediaCodec work. */
-                if (is_async) held_async_input_idx = input_idx;
+                held_input_idx = input_idx;
                 break;
             }
             g_ring_frames.fetch_sub(1, std::memory_order_acq_rel);
@@ -1611,7 +1648,7 @@ static void* decode_thread_func(void* /*arg*/) {
             const bool is_key = (mc_flags & MC_BUFFER_FLAG_KEY_FRAME) != 0;
             if (!is_config && !is_key &&
                     g_recovering_hint.load(std::memory_order_acquire)) {
-                if (is_async) held_async_input_idx = input_idx;  /* reuse it */
+                held_input_idx = input_idx;  /* reuse it */
                 g_stats_frames_skipped.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -1674,28 +1711,36 @@ static void* decode_thread_func(void* /*arg*/) {
         uint64_t total_fed = g_stats_frames_fed.load(std::memory_order_relaxed);
         if (log_us - last_log_us >= 2000000 && total_fed != last_log_fed) {
             double elapsed = (log_us - last_log_us) / 1e6;
-            uint64_t total_rendered =
-                g_stats_frames_rendered.load(std::memory_order_relaxed);
-            uint64_t total_cb = g_stats_render_callbacks.load(std::memory_order_relaxed);
+            uint64_t total_submitted =
+                g_stats_frames_submitted.load(std::memory_order_relaxed);
+            uint64_t total_releases = g_stats_texture_releases.load(std::memory_order_relaxed);
 
             LatencyWindow w;
             {
                 std::lock_guard<std::mutex> lock(g_lat_mutex);
                 std::swap(w, g_lat_window);
-                /* Keep the capacity: no reallocations in the render callback. */
-                g_lat_window.cap_render_us.reserve(w.cap_render_us.capacity());
-                g_lat_window.send_render_us.reserve(w.send_render_us.capacity());
-                g_lat_window.recv_render_us.reserve(w.recv_render_us.capacity());
+                /* Keep the capacity: no reallocations in the GL submission. */
+                g_lat_window.send_recv_us.reserve(w.send_recv_us.capacity());
+                g_lat_window.submit_gap_us.reserve(w.submit_gap_us.capacity());
+                g_lat_window.recv_feed_us.reserve(w.recv_feed_us.capacity());
+                g_lat_window.feed_out_us.reserve(w.feed_out_us.capacity());
+                g_lat_window.out_submit_us.reserve(w.out_submit_us.capacity());
+                g_lat_window.cap_submit_us.reserve(w.cap_submit_us.capacity());
+                g_lat_window.send_submit_us.reserve(w.send_submit_us.capacity());
+                g_lat_window.recv_submit_us.reserve(w.recv_submit_us.capacity());
             }
-            LatencySummary cap = summarize(w.cap_render_us);
-            LatencySummary send = summarize(w.send_render_us);
-            LatencySummary recv = summarize(w.recv_render_us);
+            LatencySummary wire = summarize(w.send_recv_us);
+            g_send_recv_p95_us.store((int64_t)(wire.p95_ms * 1000), std::memory_order_relaxed);
+            LatencySummary gap = summarize(w.submit_gap_us);
+            LatencySummary cap = summarize(w.cap_submit_us);
+            LatencySummary send = summarize(w.send_submit_us);
+            LatencySummary recv = summarize(w.recv_submit_us);
             LatencySummary rfeed = summarize(w.recv_feed_us);
             LatencySummary fout = summarize(w.feed_out_us);
-            LatencySummary orend = summarize(w.out_render_us);
-            g_stats_cap_render_p50_us.store((int64_t)(cap.p50_ms * 1000), std::memory_order_relaxed);
-            g_stats_send_render_p50_us.store((int64_t)(send.p50_ms * 1000), std::memory_order_relaxed);
-            g_stats_recv_render_p50_us.store((int64_t)(recv.p50_ms * 1000), std::memory_order_relaxed);
+            LatencySummary orend = summarize(w.out_submit_us);
+            g_stats_cap_submit_p50_us.store((int64_t)(cap.p50_ms * 1000), std::memory_order_relaxed);
+            g_stats_send_submit_p50_us.store((int64_t)(send.p50_ms * 1000), std::memory_order_relaxed);
+            g_stats_recv_submit_p50_us.store((int64_t)(recv.p50_ms * 1000), std::memory_order_relaxed);
 
             uint64_t expired;
             {
@@ -1706,19 +1751,21 @@ static void* decode_thread_func(void* /*arg*/) {
             uint64_t rate = std::max(g_recv_rate_Bps.load(std::memory_order_relaxed),
                                      g_bitrate_floor_Bps.load(std::memory_order_relaxed));
 
-            LOGI("decode[%s]: fed=%llu rendered=%llu err=%llu | "
-                 "%.1f fed/s %.1f render/s idle=%llu skip=%llu | "
+            LOGI("decode[%s]: fed=%llu submitted=%llu err=%llu | "
+                 "%.1f fed/s %.1f submit/s idle=%llu skip=%llu | "
                  "ring=%zu bytes %u frames %.0fms dec=%u | "
-                 "cap_render n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
-                 "send_render n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
-                 "recv_render n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
-                 "split recv_feed=%.1f/%.1f feed_out=%.1f/%.1f out_render=%.1f/%.1f | "
-                 "clock_unc=%.2fms rtt=%.1fms capsend=%.1fms | cb=%llu expired=%llu",
+                 "cap_submit n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
+                 "send_submit n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
+                 "recv_submit n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
+                 "split recv_feed=%.1f/%.1f feed_out=%.1f/%.1f out_submit=%.1f/%.1f | "
+                 "send_recv n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
+                 "submit_gap n=%zu p50=%.1f p95=%.1f p99=%.1f max=%.1f | "
+                 "clock_unc=%.2fms rtt=%.1fms capsend=%.1fms | texture_releases=%llu texture_drops=%llu expired=%llu",
                  is_async ? "async" : "sync",
-                 (unsigned long long)total_fed, (unsigned long long)total_rendered,
+                 (unsigned long long)total_fed, (unsigned long long)total_submitted,
                  (unsigned long long)g_stats_feed_errors.load(std::memory_order_relaxed),
                  (total_fed - last_log_fed) / elapsed,
-                 (total_rendered - last_log_rendered) / elapsed,
+                 (total_submitted - last_log_submitted) / elapsed,
                  (unsigned long long)g_stats_idle_frames.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats_frames_skipped.load(std::memory_order_relaxed),
                  ring_used, g_ring_frames.load(std::memory_order_relaxed),
@@ -1729,16 +1776,19 @@ static void* decode_thread_func(void* /*arg*/) {
                  recv.n, recv.p50_ms, recv.p95_ms, recv.p99_ms, recv.max_ms,
                  rfeed.p50_ms, rfeed.p95_ms, fout.p50_ms, fout.p95_ms,
                  orend.p50_ms, orend.p95_ms,
+                 wire.n, wire.p50_ms, wire.p95_ms, wire.p99_ms, wire.max_ms,
+                 gap.n, gap.p50_ms, gap.p95_ms, gap.p99_ms, gap.max_ms,
                  g_stats_clock_uncertainty_us.load(std::memory_order_relaxed) / 1000.0,
                  g_stats_video_rtt_us.load(std::memory_order_relaxed) / 1000.0,
                  g_stats_desktop_capture_to_send_us.load(std::memory_order_relaxed) / 1000.0,
-                 (unsigned long long)(total_cb - last_log_cb),
+                 (unsigned long long)(total_releases - last_log_releases),
+                 (unsigned long long)g_stats_texture_drops.load(std::memory_order_relaxed),
                  (unsigned long long)expired);
 
             last_log_us = log_us;
             last_log_fed = total_fed;
-            last_log_rendered = total_rendered;
-            last_log_cb = total_cb;
+            last_log_submitted = total_submitted;
+            last_log_releases = total_releases;
         }
     }
 
@@ -1773,9 +1823,9 @@ Java_com_droidscreen_app_MainActivity_nativeInit(
     g_activity = env->NewGlobalRef(thiz);
 
     jclass clazz = env->GetObjectClass(thiz);
-    g_onStatusChanged = env->GetMethodID(clazz, "onNativeStatusChanged", "(I)V");
+    g_onStatusChanged = env->GetMethodID(clazz, "onNativeStatusChanged", "(IZ)V");
     if (!g_onStatusChanged) {
-        LOGE("nativeInit: could not find onNativeStatusChanged(I)V method");
+        LOGE("nativeInit: could not find onNativeStatusChanged(IZ)V method");
         env->DeleteGlobalRef(g_activity);
         g_activity = nullptr;
         g_jvm = nullptr;
@@ -1819,7 +1869,7 @@ Java_com_droidscreen_app_MainActivity_nativeInit(
                 !g_choiceDecoderName || !g_choiceDirectSubmit ||
                 !g_choiceHasAndroidLowLatency || !g_choiceIsQcomC2 ||
                 !g_choiceIsQcomOmx) {
-            LOGW("nativeInit: CodecSelector JNI lookup incomplete; fallback will be used");
+            LOGE("nativeInit: CodecSelector JNI lookup incomplete");
             env->ExceptionClear();
             if (g_codecSelectorClass) env->DeleteGlobalRef(g_codecSelectorClass);
             if (g_decoderChoiceClass) env->DeleteGlobalRef(g_decoderChoiceClass);
@@ -1828,7 +1878,7 @@ Java_com_droidscreen_app_MainActivity_nativeInit(
             g_chooseDecoderForNative = nullptr;
         }
     } else {
-        LOGW("nativeInit: CodecSelector classes not found; fallback will be used");
+        LOGE("nativeInit: CodecSelector classes not found");
         env->ExceptionClear();
     }
     if (selectorLocal) env->DeleteLocalRef(selectorLocal);
@@ -1879,6 +1929,20 @@ Java_com_droidscreen_app_MainActivity_nativeInit(
     pthread_create(&g_decode_thread, nullptr, decode_thread_func, nullptr);
 
     LOGI("nativeInit: started successfully");
+}
+
+JNIEXPORT void JNICALL
+Java_com_droidscreen_app_MainActivity_nativeSetLogDir(JNIEnv *env, jobject, jstring dir) {
+    const char *path = env->GetStringUTFChars(dir, nullptr);
+    session_log_open(path);
+    env->ReleaseStringUTFChars(dir, path);
+}
+
+JNIEXPORT void JNICALL
+Java_com_droidscreen_app_MainActivity_nativeSessionLog(JNIEnv *env, jobject, jstring msg) {
+    const char *text = env->GetStringUTFChars(msg, nullptr);
+    session_log("%s", text);
+    env->ReleaseStringUTFChars(msg, text);
 }
 
 JNIEXPORT jint JNICALL
@@ -2005,35 +2069,37 @@ Java_com_droidscreen_app_MainActivity_nativeSendMouse(
 
 /*
  * Stats for the UI (index -> meaning, must match MainActivity):
- *   0 bytes received        1 frames rendered (releases)   2 frames fed
+ *   0 bytes received        1 GL submissions   2 frames fed
  *   3 feed errors           4 arrival jitter us (smoothed)  5 frame interval us
- *   6 frames skipped        7 capture->render p50 us     8 desktop send->render p50 us
- *   9 desktop capture->send us (last frame)                10 Android recv->render p50 us
+ *   6 frames skipped        7 capture->GL p50 us     8 desktop send->GL p50 us
+ *   9 desktop capture->send us (last frame)                10 Android recv->GL p50 us
  *  11 clock offset uncertainty us                          12 RTT us (last frame)
- *  13 idle frames
+ *  13 idle frames    14 desktop AWDL pause confirmed    15 send->receive p95 us
  * The p50 values cover the last ~2 s log window; 0 = no samples.
  */
 JNIEXPORT jlongArray JNICALL
 Java_com_droidscreen_app_MainActivity_nativeGetStats(
         JNIEnv* env, jobject /*thiz*/) {
-    jlong stats[14];
+    jlong stats[16];
     stats[0] = static_cast<jlong>(g_stats_bytes_received.load(std::memory_order_relaxed));
-    stats[1] = static_cast<jlong>(g_stats_frames_rendered.load(std::memory_order_relaxed));
+    stats[1] = static_cast<jlong>(g_stats_frames_submitted.load(std::memory_order_relaxed));
     stats[2] = static_cast<jlong>(g_stats_frames_fed.load(std::memory_order_relaxed));
     stats[3] = static_cast<jlong>(g_stats_feed_errors.load(std::memory_order_relaxed));
     stats[4] = static_cast<jlong>(g_stats_frame_jitter_us.load(std::memory_order_relaxed));
     stats[5] = static_cast<jlong>(g_stream_frame_interval_us.load(std::memory_order_relaxed));
     stats[6] = static_cast<jlong>(g_stats_frames_skipped.load(std::memory_order_relaxed));
-    stats[7] = static_cast<jlong>(g_stats_cap_render_p50_us.load(std::memory_order_relaxed));
-    stats[8] = static_cast<jlong>(g_stats_send_render_p50_us.load(std::memory_order_relaxed));
+    stats[7] = static_cast<jlong>(g_stats_cap_submit_p50_us.load(std::memory_order_relaxed));
+    stats[8] = static_cast<jlong>(g_stats_send_submit_p50_us.load(std::memory_order_relaxed));
     stats[9] = static_cast<jlong>(g_stats_desktop_capture_to_send_us.load(std::memory_order_relaxed));
-    stats[10] = static_cast<jlong>(g_stats_recv_render_p50_us.load(std::memory_order_relaxed));
+    stats[10] = static_cast<jlong>(g_stats_recv_submit_p50_us.load(std::memory_order_relaxed));
     stats[11] = static_cast<jlong>(g_stats_clock_uncertainty_us.load(std::memory_order_relaxed));
     stats[12] = static_cast<jlong>(g_stats_video_rtt_us.load(std::memory_order_relaxed));
     stats[13] = static_cast<jlong>(g_stats_idle_frames.load(std::memory_order_relaxed));
 
-    jlongArray result = env->NewLongArray(14);
-    env->SetLongArrayRegion(result, 0, 14, stats);
+    stats[14] = g_awdl_paused.load(std::memory_order_relaxed);
+    stats[15] = g_send_recv_p95_us.load(std::memory_order_relaxed);
+    jlongArray result = env->NewLongArray(16);
+    env->SetLongArrayRegion(result, 0, 16, stats);
     return result;
 }
 

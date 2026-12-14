@@ -135,9 +135,11 @@ para logs y capturas. Variables del script:
 | `EXTRA_DESKTOP_ARGS` | vacio | p. ej. `"-DroidScreenFPS 60 -DroidScreenMinIdleFPS 10"` |
 | `VALIDATION_SCENE` | `1` | `0` = escritorio quieto (mide costo en reposo) |
 | `BURST_EVERY` | `0` | mueve el cursor cada N s y mide la latencia de "despertar" |
-| `MAX_RELEASE_MS` | `15` | umbral de `release_p50` para fallar |
+| `MAX_P50_MS` | `35` | límite de `cap_submit_p50` |
+| `MAX_P95_MS` | `45` | límite de `cap_submit_p95` |
+| `MIN_SUBMIT_FPS` | `0` | mínimo de la mediana de envíos a GPU por segundo en pruebas con movimiento continuo |
 | `SKIP_BUILD` | `0` | `1` = no recompilar (iteraciones rapidas) |
-| `DROIDSCREEN_BUILD_DIR` | `build-macos` | directorio de build de macOS |
+| `DROIDSCREEN_BUILD_DIR` | `build-macos.noindex` | directorio de build de macOS |
 
 Ejemplo:
 
@@ -147,12 +149,12 @@ SKIP_MACOS_INSTALL=1 TRANSPORT=wifi RUNS=3 RUN_SECONDS=30 \
 EXTRA_DESKTOP_ARGS="-DroidScreenFPS 60" ./scripts/validate_android_latency.sh
 ```
 
-Metricas nuevas en `metrics.txt`: `release_p95`/`release_max`, `skipped_max`
+Metricas en `metrics.txt`: `cap_submit_p95`/`cap_submit_max`, `skipped_max`
 (frames salteados esperando keyframe tras una perdida), `desk_rtt_max`,
 `vt_enc_ms_p50` (encode puro de VideoToolbox), `mac_cpu_p50` y `android_cpu`
 (% de un nucleo), y `wake_p50`/`wake_max` con `BURST_EVERY`.
 
-Referencia medida (POCO Pad, Wi-Fi 6 a 5 GHz, M3 Pro, 2560x1600 HiDPI, 60 fps HEVC):
+Referencia histórica anterior al front buffer, con otros puntos de medición (POCO Pad, Wi-Fi 6 a 5 GHz, M3 Pro, 2560x1600 HiDPI, 60 fps HEVC):
 
 ```text
 release_p50=30.5 release_p95=33.0 release_max=34.2 render_fps_p50=56.8
@@ -189,7 +191,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 Bundle esperado:
 
 ```bash
-build-macos/desktop/macos/droidscreen_desktop.app
+build-macos.noindex/desktop/macos/droidscreen_desktop.app
 ```
 
 ### 3. Instalar la `.app` firmada en `/Applications`
@@ -204,7 +206,7 @@ Instalar:
 
 ```bash
 rm -rf /Applications/DroidScreen.app
-/usr/bin/ditto build-macos/desktop/macos/droidscreen_desktop.app /Applications/DroidScreen.app
+/usr/bin/ditto build-macos.noindex/desktop/macos/droidscreen_desktop.app /Applications/DroidScreen.app
 xattr -dr com.apple.quarantine /Applications/DroidScreen.app 2>/dev/null || true
 codesign --verify --deep --strict --verbose=2 /Applications/DroidScreen.app
 ```
@@ -221,7 +223,7 @@ La app que se debe abrir para pruebas es:
 /Applications/DroidScreen.app/Contents/MacOS/droidscreen_desktop
 ```
 
-No usar directamente el bundle dentro de `build-macos` para pruebas de permisos,
+No usar directamente el bundle dentro de `build-macos.noindex` para pruebas de permisos,
 porque el objetivo es conservar una identidad estable en `/Applications`.
 
 ### 4. Instalar APK en la tablet
@@ -264,7 +266,7 @@ Para validacion con escena automatica y ventana real moviendose:
 
 ```bash
 DROIDSCREEN_VALIDATION_SCENE=1 \
-DROIDSCREEN_VALIDATION_HELPER_PATH="$PWD/build-macos/desktop/macos/droidscreen_validation_scene_helper" \
+DROIDSCREEN_VALIDATION_HELPER_PATH="$PWD/build-macos.noindex/desktop/macos/droidscreen_validation_scene_helper" \
 /Applications/DroidScreen.app/Contents/MacOS/droidscreen_desktop \
   --port 38271 \
   > /tmp/droidscreen-manual/desktop.log 2>&1
@@ -303,25 +305,48 @@ Abrir las capturas y validar visualmente:
 
 ## Metricas Que Hay Que Mirar
 
-Android emite lineas similares a:
+### Wi-Fi de baja latencia en macOS
 
-```text
-lat feed=10.5ms release=21.0ms desk=5.8ms android=12.1ms rtt=1.8ms capenc=5.8ms encsend=0.0ms
-decode[sync]: fed=... rendered=... err=0 | 66.2 fed/s 65.9 render/s
-```
+Con el mismo canal, códec, resolución y escena, medir primero con el ajuste
+desactivado y repetir con **Settings → General → Low-latency Wi-Fi**. La
+autorización inicial de macOS se explica en [BUILD.md](BUILD.md).
 
-Campos:
+- Durante el stream por Wi-Fi, verificar `[WiFiLatency] Active` en el Mac y
+  `desktop AWDL pause confirmed=1` en logcat. El panel de estadísticas de la
+  tablet muestra la confirmación junto al p95 de red. Android solicita el
+  bloqueo Wi-Fi únicamente mientras la sesión usa la red inalámbrica.
+- Comparar `send_recv_p95`, `cap_submit_p95`, `submit_gap_p95` y
+  `submit_gap_max`. El último incluye cortes aislados invisibles en el p95.
+- Verificar con `ifconfig awdl0` que la interfaz inicialmente activa se
+  restaure al desconectar o salir. Si se interrumpe la comunicación con el
+  servicio, el permiso temporal vence a los cinco segundos sin renovación.
+  Una sesión USB no debe pausar AWDL ni tomar el bloqueo Wi-Fi.
 
-- `lat feed`: captura desktop hasta feed al decoder Android.
-- `lat release`: captura desktop hasta release/render en Android.
-- `desk`: captura hasta envio desde desktop.
-- `android`: recepcion Android hasta release.
-- `rtt`: round-trip estimado por ping.
-- `capenc`: captura hasta encode listo.
-- `encsend`: encode listo hasta envio.
-- `feed_errors_max`: debe ser 0 o casi 0.
-- `fed_fps_p50`: FPS alimentado al decoder.
-- `render_fps_p50`: FPS renderizado.
+### Front buffer y rotación
+
+- Comparar `sf-5s.txt` y `sf-20s.txt` durante movimiento. Buscar `DroidScreenFront`,
+  composición DEVICE, mismo ID de buffer y número de frame, RGBA sin compresión.
+  Si el fabricante omite estos campos no se puede confirmar el bypass.
+- En `adb logcat -s DroidScreenGL`, verificar que `draws` avance y que
+  `transactions=1` mientras no cambie la orientación. `busyRetries` cuenta
+  sondeos con la GPU ocupada. `texture_drops_max` cuenta los frames descartados
+  por una textura pendiente o reemplazados antes del dibujo con la GPU ocupada. `releaseToGpuMeanUs` mide desde la salida
+  del decoder hasta la señal de la fence anterior, observada al próximo dibujo.
+- Con rotación automática activa, girar 180° en espera y durante una sesión.
+  Comprobar un escritorio estático, movimiento, toques en las cuatro esquinas
+  y el Deck. El cambio de transform puede sumar una transacción.
+- `submit_gap` mide el intervalo en ms entre envíos consecutivos a GL durante
+  movimiento. Se reinicia al recibir un frame de reposo. A 60 FPS buscar
+  intervalos cercanos a 16,7 ms y revisar el máximo aun si el promedio es bueno.
+- `send_recv` incluye la escritura TCP del Mac, la red y la recepción del
+  paquete completo en Android. Se calcula por frame con los relojes alineados.
+  Para separar esos picos del decoder, comparar con `feed_out` y con pings
+  simultáneos al router y a la tablet. Los p50 y p95 del resumen son medianas
+  ponderadas de las ventanas de dos segundos.
+- `cap_submit`, `send_submit` y `recv_submit` terminan al enviar el dibujo
+  con glFlush. `submit_fps_p50` cuenta esos envíos. `feed_errors_max` debería
+  ser cero. Para medir latencia visible y tearing usar una cámara rápida con
+  el mismo contador y punto de pantalla en ambas pruebas.
 
 Desktop emite lineas de calidad:
 
@@ -368,22 +393,11 @@ Para una corrida buena:
 - Las 3 capturas activas deben ser visibles.
 - `non_black` debe estar alto, normalmente cerca de `1.0000`.
 - `feed_errors_max` debe ser `0`.
-- `render_fps_p50` debe estar estable para el modo probado.
-- `release_p50` debe ser lo mas bajo posible sin romper imagen.
+- `submit_fps_p50` debe estar estable para el modo probado.
+- `cap_submit_p50` debe ser lo mas bajo posible sin romper imagen.
 - Bajo movimiento, deben existir P-frames reales: `delta` debe ser no-cero y
   `key` solo debe aparecer periodicamente.
 - No debe haber pantalla negra al reconectar.
-
-Nota: el script mantiene un umbral estricto de `release_p50 <= 15ms`. En la
-POCO Pad, durante las pruebas con ventana movil, una corrida util para depurar
-dio aproximadamente:
-
-```text
-release_p50=21.0ms feed_errors_max=0 render_fps_p50=65.9 quality_kbps_p50=8310 motion_p50=3.51
-```
-
-Ese resultado no pasa el umbral agresivo de 15ms, pero si confirma imagen
-visible, P-frames reales y ausencia de errores de feed.
 
 ## Problemas Comunes
 
@@ -439,7 +453,7 @@ La senal esperada despues del fix es:
 
 - NALs H.264 tipo IDR al inicio y luego P-frames.
 - `delta` no-cero.
-- `render_fps_p50` estable.
+- `submit_fps_p50` estable.
 - `feed_errors_max=0`.
 
 Si `delta=0.0kb` durante toda la corrida y `key` aparece en todos los frames,

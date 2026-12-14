@@ -5,6 +5,7 @@
 #include "droidscreen/server.h"
 
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -164,6 +165,16 @@ bool TCPClient::connect(const char* host, uint16_t port, int timeout_ms) {
         return false;
     }
     configure_socket();
+#ifdef __APPLE__
+    // Responsive multimedia is Darwin's screen-sharing service class.
+    // Set it before connect, and leave the local adb tunnel untouched.
+    auto* peer = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
+    if ((ntohl(peer->sin_addr.s_addr) >> 24) != 127) {
+        int service = NET_SERVICE_TYPE_RV;
+        if (setsockopt(fd_, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service, sizeof(service)) != 0)
+            fprintf(stderr, "[tcp] screen sharing service class: %s\n", strerror(errno));
+    }
+#endif
 
     // Non-blocking connect so an unreachable host fails after timeout_ms
     // instead of the OS default (75 s on macOS).
@@ -268,6 +279,22 @@ HelloResult perform_hello(TCPClient* client,
     return HelloResult::Accepted;
 }
 
+std::string TCPClient::last_error() const {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    return last_error_;
+}
+
+void TCPClient::record_error(const char* fmt, ...) {
+    char msg[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+    fprintf(stderr, "[tcp] %s\n", msg);
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    last_error_ = msg;
+}
+
 bool TCPClient::send_all(const void* data, size_t len) {
     if (fd_ == kInvalidSocket) return false;
 
@@ -282,8 +309,8 @@ bool TCPClient::send_all(const void* data, size_t len) {
         ssize_t sent = ::send(fd_, ptr, remaining, MSG_NOSIGNAL);
 #endif
         if (sent <= 0) {
-            fprintf(stderr, "[tcp] send() failed: %s\n",
-                    sent < 0 ? strerror(errno) : "sent 0 bytes");
+            record_error("send() failed: %s",
+                         sent < 0 ? strerror(errno) : "sent 0 bytes");
             return false;
         }
         ptr += sent;
@@ -305,11 +332,12 @@ bool TCPClient::recv_exact(void* buf, size_t len) {
 #else
         ssize_t recvd = ::recv(fd_, ptr, remaining, 0);
 #endif
+        if (recvd < 0 && errno == EINTR) continue;
         if (recvd <= 0) {
             if (recvd == 0) {
-                fprintf(stderr, "[tcp] connection closed by peer\n");
+                record_error("recv(): connection closed by peer (FIN)");
             } else {
-                fprintf(stderr, "[tcp] recv() failed\n");
+                record_error("recv() failed: %s", strerror(errno));
             }
             return false;
         }
@@ -366,13 +394,12 @@ bool TCPClient::send_message(uint8_t type, uint8_t flags,
         if (n <= 0) {
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
                           errno == ETIMEDOUT)) {
-                fprintf(stderr,
-                        "[tcp] writev() timed out after %zu/%zu bytes "
-                        "(peer not draining: %s); dropping connection\n",
-                        written, total, strerror(errno));
+                record_error("writev() timed out after %zu/%zu bytes "
+                             "(peer not draining: %s); dropping connection",
+                             written, total, strerror(errno));
             } else {
-                fprintf(stderr, "[tcp] writev() failed: %s\n",
-                        n < 0 ? strerror(errno) : "wrote 0 bytes");
+                record_error("writev() failed: %s",
+                             n < 0 ? strerror(errno) : "wrote 0 bytes");
             }
             return false;
         }

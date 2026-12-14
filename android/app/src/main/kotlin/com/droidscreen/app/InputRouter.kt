@@ -3,9 +3,8 @@ package com.droidscreen.app
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
-import kotlin.math.abs
+import android.view.ViewConfiguration
 import kotlin.math.cos
-import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.roundToInt
@@ -52,6 +51,7 @@ object InputRouter {
         IGNORE
     }
 
+    private val finger = FingerMotion()
     private var activeMousePointerId: Int? = null
 
     fun forwardTouch(
@@ -63,6 +63,9 @@ object InputRouter {
         settings: InputSettings,
         activity: MainActivity
     ): Boolean {
+        if (event.actionMasked != MotionEvent.ACTION_MOVE && event.actionMasked != MotionEvent.ACTION_UP) {
+            finger.unlock()
+        }
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             activeMousePointerId = null
             return routeCancelAll(
@@ -212,7 +215,7 @@ object InputRouter {
         }
         return when (target) {
             InputTarget.TOUCH -> {
-                sendTouch(inputView, surfaceView, event, pointerIndex, surfaceWidth, surfaceHeight, activity)
+                sendTouch(inputView, surfaceView, event, pointerIndex, surfaceWidth, surfaceHeight, activity, source)
                 true
             }
 
@@ -315,7 +318,6 @@ object InputRouter {
         when (source) {
             PointerSource.FINGER -> when (settings.fingerInputMode) {
                 FingerInputMode.NATIVE_TOUCH -> InputTarget.TOUCH
-                FingerInputMode.MOUSE_CURSOR -> InputTarget.MOUSE
                 FingerInputMode.OFF -> InputTarget.IGNORE
             }
 
@@ -337,36 +339,45 @@ object InputRouter {
         pointerIndex: Int,
         surfaceWidth: Int,
         surfaceHeight: Int,
-        activity: MainActivity
+        activity: MainActivity,
+        source: PointerSource
     ) {
         val action = actionForTouchEvent(event)
-        if (action < 0) {
-            return
+        if (action < 0) return
+        val pointer = event.getPointerId(pointerIndex)
+        val x = event.getX(pointerIndex)
+        val y = event.getY(pointerIndex)
+        val isFinger = source == PointerSource.FINGER
+        if (isFinger && event.actionMasked == MotionEvent.ACTION_DOWN) {
+            val slop = ViewConfiguration.get(inputView.context).scaledTouchSlop
+            finger.begin(pointer, x, y, slop)
         }
-
-        val pointerId = event.getPointerId(pointerIndex)
-        val (xFrac, yFrac) = getSurfaceRelativeNormalizedXY(
-            inputView,
-            surfaceView,
-            event,
-            pointerIndex,
-            surfaceWidth,
-            surfaceHeight
-        )
-        val pressureOrDistance = getPressureOrDistance(event, pointerIndex)
-        val normalizedContactArea = getNormalizedContactArea(event, pointerIndex, surfaceWidth, surfaceHeight)
+        val pressure = getPressureOrDistance(event, pointerIndex)
         val orientation = getRotationDegrees(event, pointerIndex)
-
-        activity.nativeSendTouch(
-            action,
-            pointerId,
-            xFrac,
-            yFrac,
-            pressureOrDistance,
-            normalizedContactArea.first,
-            normalizedContactArea.second,
-            orientation
-        )
+        val area = getNormalizedContactArea(event, pointerIndex, surfaceWidth, surfaceHeight)
+        fun emit(kind: Int, px: Float, py: Float) {
+            val (nx, ny) = getSurfaceRelativeNormalizedXY(inputView, surfaceView, event,
+                pointerIndex, surfaceWidth, surfaceHeight, px, py)
+            activity.nativeSendTouch(kind, pointer, nx, ny, pressure, area.first, area.second, orientation)
+        }
+        if (isFinger && finger.pinned(pointer) && (action == DS_TOUCH_MOVE || action == DS_TOUCH_UP)) {
+            // A fast out-and-back may fit inside a single batched MotionEvent.
+            for (i in 0 until event.historySize) {
+                val hx = event.getHistoricalX(pointerIndex, i)
+                val hy = event.getHistoricalY(pointerIndex, i)
+                if (finger.crosses(pointer, hx, hy)) {
+                    emit(DS_TOUCH_MOVE, hx, hy)
+                    break
+                }
+            }
+            if (finger.crosses(pointer, x, y) && action == DS_TOUCH_UP) {
+                // Preserve a short swipe even if the last displacement arrived on lift.
+                emit(DS_TOUCH_MOVE, x, y)
+            }
+            if (action == DS_TOUCH_MOVE && finger.pinned(pointer)) return
+        }
+        emit(action, finger.x(pointer, x), finger.y(pointer, y))
+        if (action == DS_TOUCH_UP || action == DS_TOUCH_CANCEL) finger.unlock()
     }
 
     private fun sendPen(
@@ -511,10 +522,12 @@ object InputRouter {
         event: MotionEvent,
         pointerIndex: Int,
         surfaceWidth: Int,
-        surfaceHeight: Int
+        surfaceHeight: Int,
+        localX: Float = event.getX(pointerIndex),
+        localY: Float = event.getY(pointerIndex)
     ): Pair<Int, Int> {
-        var x = event.getX(pointerIndex)
-        var y = event.getY(pointerIndex)
+        var x = localX
+        var y = localY
 
         if (inputView !== surfaceView) {
             val inputLocation = IntArray(2)
@@ -623,35 +636,16 @@ object InputRouter {
         surfaceWidth: Int,
         surfaceHeight: Int
     ): Pair<Int, Int> {
-        if (surfaceWidth <= 0 || surfaceHeight <= 0) {
-            return 0 to 0
-        }
-
-        val device = event.device
-        val orientation = if (device?.getMotionRange(MotionEvent.AXIS_ORIENTATION, event.source) == null) {
-            (Math.PI / 4.0).toFloat()
-        } else {
-            event.getOrientation(pointerIndex)
-        }
-
-        val (contactAreaMajor, contactAreaMinor) = when (event.actionMasked) {
-            MotionEvent.ACTION_HOVER_ENTER,
-            MotionEvent.ACTION_HOVER_MOVE,
-            MotionEvent.ACTION_HOVER_EXIT -> event.getToolMajor(pointerIndex) to event.getToolMinor(pointerIndex)
-
-            else -> event.getTouchMajor(pointerIndex) to event.getTouchMinor(pointerIndex)
-        }
-
-        val majorCartesian = polarToCartesian(contactAreaMajor, orientation)
-        val minorCartesian = polarToCartesian(contactAreaMinor, orientation + (Math.PI / 2.0).toFloat())
-
-        majorCartesian[0] = min(abs(majorCartesian[0]), surfaceWidth.toFloat()) / surfaceWidth.toFloat()
-        minorCartesian[0] = min(abs(minorCartesian[0]), surfaceWidth.toFloat()) / surfaceWidth.toFloat()
-        majorCartesian[1] = min(abs(majorCartesian[1]), surfaceHeight.toFloat()) / surfaceHeight.toFloat()
-        minorCartesian[1] = min(abs(minorCartesian[1]), surfaceHeight.toFloat()) / surfaceHeight.toFloat()
-
-        return normalizeUnit(cartesianToRadius(majorCartesian)) to
-            normalizeUnit(cartesianToRadius(minorCartesian))
+        // Android reports ellipse diameters in pixels, with orientation from vertical.
+        // HID consumes horizontal and vertical extents relative to their own axes.
+        val major = event.getTouchMajor(pointerIndex)
+        val minor = event.getTouchMinor(pointerIndex)
+        val angle = event.getOrientation(pointerIndex)
+        val s = sin(angle)
+        val c = cos(angle)
+        val width = sqrt(major * major * s * s + minor * minor * c * c)
+        val height = sqrt(major * major * c * c + minor * minor * s * s)
+        return normalizeContact(width, surfaceWidth) to normalizeContact(height, surfaceHeight)
     }
 
     private fun normalizeValueInRange(value: Float, range: InputDevice.MotionRange): Int {
@@ -660,12 +654,6 @@ object InputRouter {
         }
         return normalizeUnit((value - range.min) / range.range)
     }
-
-    private fun polarToCartesian(r: Float, theta: Float): FloatArray =
-        floatArrayOf((r * cos(theta)), (r * sin(theta)))
-
-    private fun cartesianToRadius(point: FloatArray): Float =
-        sqrt((point[0] * point[0]) + (point[1] * point[1]))
 
     private fun supportsAxis(event: MotionEvent, axis: Int): Boolean =
         event.device?.motionRanges?.any { range ->

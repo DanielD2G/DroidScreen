@@ -4,7 +4,6 @@ import android.content.Context
 
 enum class FingerInputMode(val storageValue: String, val label: String, val shortLabel: String) {
     NATIVE_TOUCH("native_touch", "Native touch", "Touch"),
-    MOUSE_CURSOR("mouse_cursor", "Mouse cursor", "Mouse"),
     OFF("off", "Off", "Off");
 
     companion object {

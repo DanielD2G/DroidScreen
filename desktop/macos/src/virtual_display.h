@@ -25,8 +25,8 @@ public:
     ///                2× the logical resolution, macOS renders at 2x density.
     ///                Text and UI look much sharper.
     /// @return true on success.
-    bool create(uint32_t width, uint32_t height, uint32_t fps = 60,
-                bool hidpi = false);
+    bool create(uint32_t width, uint32_t height, uint32_t fps, bool hidpi,
+                double width_mm, double height_mm);
 
     /// Destroy the virtual display.
     void destroy();

@@ -17,12 +17,14 @@ add_library(droidscreen_native SHARED
     native_bridge.cpp
     tcp_server.cpp
     decoder.cpp
+    front_buffer.cpp
     touch_sender.cpp
     pen_sender.cpp
     mouse_sender.cpp
     deck_sender.cpp
     key_sender.cpp
     outbound.cpp
+    session_log.cpp
 )
 
 target_include_directories(droidscreen_native PRIVATE
@@ -32,6 +34,8 @@ target_include_directories(droidscreen_native PRIVATE
 target_link_libraries(droidscreen_native
     droidscreen_protocol
     mediandk
+    EGL
+    GLESv3
     android
     log
 )

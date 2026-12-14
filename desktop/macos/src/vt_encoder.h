@@ -1,5 +1,5 @@
 /*
- * DroidScreen macOS - VideoToolbox H.264 encoder
+ * DroidScreen macOS - VideoToolbox H.264 / HEVC encoder
  *
  * Hardware-accelerated H.264 encoding using VTCompressionSession.
  * Outputs Annex B format NAL units suitable for Android MediaCodec.
@@ -40,7 +40,8 @@ private:
     VTCompressionSessionRef session_ = nullptr;
     uint32_t width_  = 0;
     uint32_t height_ = 0;
-    uint32_t fps_    = 0;
+    int32_t session_hz_ = 0;
+    int64_t frame_index_ = 0;
     ds_codec_t codec_ = DS_CODEC_H264;
 
     std::atomic<bool> keyframe_pending_{false};
@@ -49,16 +50,11 @@ private:
     // Mutex to protect one-time config emission and Annex B scratch storage.
     std::mutex encode_mutex_;
 
-    /// Extract SPS/PPS from the format description and emit as config packet.
     /// Burst budget (DataRateLimits) for the given average bitrate.
     void apply_data_rate_limits(int32_t bitrate_bps);
     /// Sends VPS/SPS/PPS. False (and a keyframe re-armed) if any set is missing.
     bool emit_config(CMFormatDescriptionRef fmt, int64_t timestamp_us,
                      const std::function<void(const EncodedPacket&)>& on_packet);
-
-    /// Convert AVCC-formatted sample buffer to Annex B and emit.
-    void emit_frame(CMSampleBufferRef sample_buf, bool is_keyframe,
-                    const std::function<void(const EncodedPacket&)>& on_packet);
 
     /// Static VTCompressionSession output callback.
     static void output_callback(void* refcon,

@@ -71,10 +71,19 @@ Pipeline::Pipeline(Capturer *capturer, Encoder *encoder, TCPClient *client,
 
 Pipeline::~Pipeline() { stop(); }
 
+std::string Pipeline::failure_reason() const {
+  std::lock_guard<std::mutex> lock(failure_mutex_);
+  return failure_reason_;
+}
+
 void Pipeline::mark_failed(const char *reason) {
   if (!running_.exchange(false))
     return;
 
+  {
+    std::lock_guard<std::mutex> lock(failure_mutex_);
+    failure_reason_ = reason ? reason : "failure";
+  }
   fprintf(stderr, "[pipeline] %s; marking pipeline failed\n",
           reason ? reason : "failure");
 
@@ -228,6 +237,11 @@ bool Pipeline::start(uint32_t width, uint32_t height, uint32_t fps,
   }
 
   target_fps_ = fps;
+#ifdef __APPLE__
+  // Overlap one VT completion with the next submission.
+  // The same permits bound unsent packets during network stalls.
+  encode_limit_ = 2;
+#endif
   target_bitrate_kbps_ = bitrate_kbps;
   quality_window_start_us_ = 0;
   quality_window_bytes_ = 0;
@@ -248,6 +262,10 @@ bool Pipeline::start(uint32_t width, uint32_t height, uint32_t fps,
       /*min_kbps=*/(std::max)(4000u, (std::min)(bitrate_kbps / 4, 8000u)),
       /*max_kbps=*/bitrate_kbps);
 
+  {
+    std::lock_guard<std::mutex> lock(failure_mutex_);
+    failure_reason_.clear();
+  }
   running_.store(true);
   frames_encoded_.store(0);
   frames_captured_.store(0);
@@ -256,6 +274,9 @@ bool Pipeline::start(uint32_t width, uint32_t height, uint32_t fps,
   frames_idle_resent_.store(0);
   bytes_sent_.store(0);
   last_encode_us_.store(0);
+  wait_us_sum_.store(0);
+  encode_us_sum_.store(0);
+  encode_samples_.store(0);
   last_send_us_.store(0);
   last_capture_to_send_us_.store(0);
   last_capture_callback_us_.store(now_us());
@@ -282,7 +303,7 @@ bool Pipeline::start(uint32_t width, uint32_t height, uint32_t fps,
     handle_capturer_error(reason ? reason : "capturer error");
   });
 
-  // Start capture -- frames get pushed into capture_queue_.
+  // Start capture -- frames get pushed into the latest frame slot.
   // Newest-frame-wins: we keep at most 1 frame, always the latest.
   capture_callback_ = [this](const CapturedFrame &frame) {
     last_capture_callback_us_.store(now_us());
@@ -304,14 +325,8 @@ bool Pipeline::start(uint32_t width, uint32_t height, uint32_t fps,
 
     std::lock_guard<std::mutex> lock(capture_mutex_);
 
-    // Drop ALL older frames -- always encode the freshest one.
-    while (!capture_queue_.empty()) {
-      auto &old = capture_queue_.front();
-      release_captured_frame(old);
-      capture_queue_.pop_front();
+    if (latest_frame_.put(frame))
       frames_dropped_.fetch_add(1);
-    }
-    capture_queue_.push_back(frame);
     capture_cv_.notify_one();
   };
 
@@ -319,6 +334,10 @@ bool Pipeline::start(uint32_t width, uint32_t height, uint32_t fps,
     fprintf(stderr, "[pipeline] capturer start failed\n");
     running_.store(false);
     capturer_->stop();
+    {
+      std::lock_guard<std::mutex> lock(capture_mutex_);
+      latest_frame_.clear();
+    }
     encoder_->shutdown();
     capturer_->set_error_callback(nullptr);
     return false;
@@ -406,14 +425,10 @@ void Pipeline::stop() {
     return;
   }
 
-  // Drain any remaining frames in capture_queue_.
+  // Drain any remaining frames in the latest frame slot.
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    while (!capture_queue_.empty()) {
-      auto &f = capture_queue_.front();
-      release_captured_frame(f);
-      capture_queue_.pop_front();
-    }
+    latest_frame_.clear();
   }
 
   // Shut down the encoder: flushes in-flight VT callbacks (they see
@@ -471,6 +486,7 @@ void Pipeline::handle_encoded_packet(const EncodedPacket &pkt,
     display_time_us = 0;
   last_encode_us_.store(t_enc_end - t_enc_start);
   if (!pkt.is_config) {
+    wait_us_sum_.fetch_add((std::max)(int64_t{0}, t_enc_start - submit_pts_us));
     encode_us_sum_.fetch_add(static_cast<uint64_t>(t_enc_end - t_enc_start));
     encode_samples_.fetch_add(1);
   }
@@ -506,7 +522,7 @@ void Pipeline::handle_encoded_packet(const EncodedPacket &pkt,
 
 // --------------------------------------------------------------------------
 // Stage 2: encode thread
-// Takes an encode permit, pops the newest frame from capture_queue_ and
+// Takes an encode permit, pops the newest frame from the latest frame slot and
 // submits it to the encoder. While the permit is busy, new captures keep
 // replacing the waiting one (newest-frame-wins), so the frame that finally
 // gets encoded is the freshest -- and the last change is never dropped.
@@ -528,14 +544,14 @@ void Pipeline::encode_loop() {
   last_frame.native_handle = nullptr;
   last_frame.release_fn = nullptr;
 
-  // Capture runs faster than the stream (>= 120 Hz, fresher frames), so the
-  // encoder is paced to target_fps on a fixed schedule: on average no more
-  // than target_fps frames per second, so the bits per frame -- and the
-  // quality -- stay what the stream fps and bitrate give. A change after a
-  // still period is encoded at once (the schedule restarts from it).
+  // At 120 Hz the virtual display is already our clock. A second timer
+  // can drift almost one full refresh behind the arriving SCK surfaces.
+#ifdef __APPLE__
+  const bool display_paced = target_fps_ >= 120;
+#else
+  constexpr bool display_paced = false;
+#endif
   const int64_t encode_interval_us = idle_interval_us_for_fps(target_fps_);
-  // Capture tick at the >= 120 Hz capture rate, and how early a capture may
-  // land and still count as "at" its slot.
   constexpr int64_t kCaptureTickUs = 8333;
   constexpr int64_t kSlotJitterUs = 1500;
   int64_t next_encode_us = 0;
@@ -556,28 +572,28 @@ void Pipeline::encode_loop() {
     {
       std::unique_lock<std::mutex> lock(capture_mutex_);
       const int64_t idle_deadline_us = now_us() + max_idle_interval_us_;
-      // A frame that arrived before its slot is not encoded when the slot
+      // When oversampling, a frame before its slot is not encoded when the slot
       // opens: the next capture (one tick later) is due right then and is
       // fresher. It is only encoded if that capture never comes (the screen
       // stopped changing), one tick after the slot, so the last change is
       // never lost. Arrival and now_us() share the steady clock.
       auto ready = [&] {
-        if (capture_queue_.empty() ||
-            encodes_in_flight_ >= kMaxEncodesInFlight)
+        if (latest_frame_.empty() ||
+            encodes_in_flight_ >= encode_limit_)
           return false;
         const int64_t now = now_us();
-        return capture_queue_.back().timestamp_us >= next_encode_us - kSlotJitterUs ||
+        return display_paced || latest_frame_.timestamp_us() >= next_encode_us - kSlotJitterUs ||
                now >= next_encode_us + kCaptureTickUs;
       };
       while (running_.load() && !ready()) {
         const int64_t now = now_us();
         if (now >= idle_deadline_us)
           break;
-        // A frame is waiting with a free permit: wake for its fallback.
+        // A frame is waiting with a free permit: wake at its deadline.
         // Otherwise wait for a capture or a released permit (both notify).
         int64_t until = idle_deadline_us;
-        if (!capture_queue_.empty() &&
-            encodes_in_flight_ < kMaxEncodesInFlight)
+        if (!latest_frame_.empty() &&
+            encodes_in_flight_ < encode_limit_)
           until = (std::min)(until, next_encode_us + kCaptureTickUs);
         capture_cv_.wait_for(lock, std::chrono::microseconds(until - now));
       }
@@ -586,19 +602,12 @@ void Pipeline::encode_loop() {
       if (!running_.load())
         break;
 
-      const bool permit_free = encodes_in_flight_ < kMaxEncodesInFlight;
+      const bool permit_free = encodes_in_flight_ < encode_limit_;
       if (woke) {
         got_new_frame = true;
-        frame = capture_queue_.back();
-        capture_queue_.pop_back();
-        while (!capture_queue_.empty()) {
-          auto &old = capture_queue_.front();
-          release_captured_frame(old);
-          capture_queue_.pop_front();
-          frames_dropped_.fetch_add(1);
-        }
+        frame = latest_frame_.take();
         permit = acquire_encode_permit_locked();
-      } else if (capture_queue_.empty() && permit_free &&
+      } else if (latest_frame_.empty() && permit_free &&
                  last_frame.native_handle) {
         do_idle = true;
         permit = acquire_encode_permit_locked();
@@ -618,7 +627,7 @@ void Pipeline::encode_loop() {
 
     if (got_new_frame) {
       const int64_t t_enc_start = now_us();
-      schedule_next_encode(t_enc_start);
+      if (!display_paced) schedule_next_encode(t_enc_start);
       const int64_t pts = (std::max)(frame.timestamp_us, last_pts_us_ + 1);
       last_pts_us_ = pts;
       bool ok = encoder_->encode(
@@ -708,6 +717,7 @@ void Pipeline::send_loop() {
     telemetry.capture_to_send_us = capture_to_send_us;
     telemetry.rtt_us = last_rtt_us_.load();
     telemetry.flags = pkt.is_idle ? DS_VIDEO_TELEMETRY_FLAG_IDLE : 0;
+    if (awdl_paused_.load()) telemetry.flags |= DS_VIDEO_TELEMETRY_FLAG_AWDL_PAUSED;
     telemetry.display_time_us = pkt.display_time_us;
     telemetry.desktop_send_us = t_send_start;
     telemetry.clock_uncertainty_us = clock_uncertainty_us_.load();
@@ -789,8 +799,8 @@ void Pipeline::send_loop() {
           }
         }
       } else {
-        fprintf(stderr, "[send] TCP send failed\n");
-        running_.store(false);
+        const std::string why = "video send failed: " + client_->last_error();
+        mark_failed(why.c_str());
         break;
       }
     }
@@ -808,10 +818,8 @@ void Pipeline::recv_loop() {
   while (running_.load()) {
     ds_header_t hdr;
     if (!client_->recv_header(&hdr)) {
-      if (running_.load()) {
-        fprintf(stderr, "[recv] connection lost\n");
-      }
-      running_.store(false);
+      const std::string why = "receive failed: " + client_->last_error();
+      mark_failed(why.c_str());
       break;
     }
 
@@ -823,8 +831,9 @@ void Pipeline::recv_loop() {
     if (hdr.length > 0) {
       payload.resize(hdr.length);
       if (!client_->recv_exact(payload.data(), hdr.length)) {
-        fprintf(stderr, "[recv] failed to read payload\n");
-        running_.store(false);
+        const std::string why =
+            "receive failed mid-message: " + client_->last_error();
+        mark_failed(why.c_str());
         break;
       }
     }
@@ -944,10 +953,8 @@ void Pipeline::ping_loop() {
       pings_sent++;
       if (!client_->send_message(DS_MSG_PING, 0, ping_payload,
                                  sizeof(ping_payload))) {
-        if (running_.load()) {
-          fprintf(stderr, "[ping] send failed\n");
-        }
-        running_.store(false);
+        const std::string why = "ping send failed: " + client_->last_error();
+        mark_failed(why.c_str());
         break;
       }
     }
@@ -1057,8 +1064,7 @@ void Pipeline::handle_control(const uint8_t *data, size_t len) {
     break;
 
   case DS_CTRL_DISCONNECT:
-    fprintf(stderr, "[ctrl] disconnect requested\n");
-    running_.store(false);
+    mark_failed("tablet asked to disconnect");
     break;
 
   case DS_CTRL_DISPLAY_OFF:
@@ -1088,7 +1094,7 @@ void Pipeline::handle_control(const uint8_t *data, size_t len) {
 
 size_t Pipeline::capture_queue_depth() const {
   std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(capture_mutex_));
-  return capture_queue_.size();
+  return latest_frame_.empty() ? 0 : 1;
 }
 
 size_t Pipeline::send_queue_depth() const {

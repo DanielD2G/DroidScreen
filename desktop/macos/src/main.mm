@@ -29,6 +29,7 @@
 #include "touch_injector_mac.h"
 #include "wifi_discovery.h"
 #import "ui/DSUIBridge.h"
+#import "latency/WifiLatency.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -502,11 +503,20 @@ static void setup_debug_logging() {
                                                attributes:nil
                                                     error:nil];
 
-    // Rotate: keep previous log as .prev.log
+    // Rotate: droidscreen.prev.log is the last run, droidscreen.prev2..5.log
+    // the ones before it (a drop is often noticed after the app restarted).
     g_logFilePath = [logDir stringByAppendingPathComponent:@"droidscreen.log"];
-    NSString* prevPath = [logDir stringByAppendingPathComponent:@"droidscreen.prev.log"];
-    [[NSFileManager defaultManager] removeItemAtPath:prevPath error:nil];
-    [[NSFileManager defaultManager] moveItemAtPath:g_logFilePath toPath:prevPath error:nil];
+    NSFileManager* fm = [NSFileManager defaultManager];
+    auto prevPath = ^NSString*(int n) {
+        NSString* name = n == 1 ? @"droidscreen.prev.log"
+                                : [NSString stringWithFormat:@"droidscreen.prev%d.log", n];
+        return [logDir stringByAppendingPathComponent:name];
+    };
+    [fm removeItemAtPath:prevPath(5) error:nil];
+    for (int n = 4; n >= 1; n--) {
+        [fm moveItemAtPath:prevPath(n) toPath:prevPath(n + 1) error:nil];
+    }
+    [fm moveItemAtPath:g_logFilePath toPath:prevPath(1) error:nil];
 
     g_logFile = fopen([g_logFilePath UTF8String], "w");
     if (g_logFile) {
@@ -934,6 +944,14 @@ static void adb_forward_remove(uint16_t port) {
     adb_run(@[@"forward", @"--remove", tcpArg]);
 }
 
+// Android's logical density (wm density) is a UI preference, not panel DPI.
+static double adb_panel_dpi() {
+    NSString* pair = adb_run_output(@[@"shell",
+        @"dumpsys display | grep 'DisplayDeviceInfo{' | grep 'touch INTERNAL' | head -1 | grep -oE '[0-9.]+ x [0-9.]+ dpi'"]);
+    double x = 0, y = 0;
+    return pair.length && sscanf(pair.UTF8String, "%lf x %lf dpi", &x, &y) == 2 ? (x + y) / 2 : 0;
+}
+
 /// Queries the connected Android device's physical screen resolution via ADB.
 /// Returns as landscape (width >= height). Returns {0,0} on failure.
 static CGSize adb_device_resolution() {
@@ -1049,6 +1067,7 @@ static BOOL adb_droidscreen_running() {
 
     // Interface (SwiftUI) and what it shows.
     id<DSUIController> _ui;
+    DSWifiLatency* _wifiLatency;
     NSString* _statusDetail;
     NSString* _activeTabletName;
     NSString* _activeAddress;
@@ -1070,7 +1089,10 @@ static BOOL adb_droidscreen_running() {
     uint64_t _lastStatsBytes;
     uint64_t _lastStatsEncSum;
     uint64_t _lastStatsEncN;
+    uint64_t _lastStatsWaitSum;
     CFAbsoluteTime _lastStatsTime;
+    CFAbsoluteTime _streamStartedAt;
+    NSString* _lastStatsLine;
 
     // Validation-only animated window. Enabled by the validation script via
     // DROIDSCREEN_VALIDATION_SCENE=1 and pinned to the virtual display ID.
@@ -1136,6 +1158,19 @@ static BOOL adb_droidscreen_running() {
 
     [self loadDeckApps];
     _ui = DSUICreateController(self);
+    _wifiLatency = [DSWifiLatency new];
+    __weak AppDelegate *latencyOwner = self;
+    _wifiLatency.changed = ^{
+        AppDelegate *owner = latencyOwner;
+        if (!owner) return;
+        BOOL paused = owner->_wifiLatency.paused;
+        dispatch_async(owner->_streamQueue, ^{
+            if (owner->_pipeline && owner->_streamingOverWifi)
+                owner->_pipeline->set_awdl_paused(paused);
+        });
+        [owner pushUIState];
+    };
+    [_wifiLatency refresh];
     [self pushUIState];
     [self startDeviceDetection];
     [self startWifiDiscovery];
@@ -1154,6 +1189,7 @@ static BOOL adb_droidscreen_running() {
 }
 
 - (void)applicationWillTerminate:(NSNotification*)notification {
+    _wifiLatency.streaming = NO;
     [self stopDeviceDetection];
     if (_wifiDiscovery) _wifiDiscovery->stop();
     [self stopStatsTimer];
@@ -1236,6 +1272,9 @@ static NSString* adb_device_name() {
     NSString* phase = _isStreaming ? @"streaming" : ((_isBusy || _uiPending) ? @"connecting" : @"idle");
     NSMutableDictionary* state = [@{
         @"phase":     phase,
+        @"lowLatencyWifi": @(_wifiLatency.enabled),
+        @"wifiApproval": @(_wifiLatency.needsApproval),
+        @"wifiLatencyStatus": _wifiLatency.status,
         @"detail":    _statusDetail ?: @"Not connected",
         @"usbDevice": @(_usbDevicePresent),
     } mutableCopy];
@@ -1391,6 +1430,19 @@ static NSString* adb_device_name() {
         [self updateConnectMenuTitle:@""];
         dispatch_async(dispatch_get_main_queue(), ^{ [self rebuildWifiMenu]; });
     });
+}
+
+- (void)uiSetLowLatencyWifi:(BOOL)enabled {
+    _wifiLatency.enabled = enabled;
+    [self pushUIState];
+}
+
+- (void)uiApproveWifiHelper {
+    [_wifiLatency openApproval];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    if (_wifiLatency.needsApproval) [_wifiLatency refresh];
 }
 
 - (void)uiSettingsChanged:(BOOL)reconnect {
@@ -1598,26 +1650,9 @@ struct StreamSettings {
 
 /// Global settings overlaid with what the user chose for this tablet.
 /// Command-line overrides (-DroidScreenFPS 60, ...) still win, for tests.
-/// 120 fps only where the encoder keeps up. Measured on Apple silicon: a
-/// 2560x1600 frame takes ~11 ms in VideoToolbox (> the 8.3 ms budget), so
-/// ~10% of frames were dropped and motion stuttered; 1920x1200 takes ~7 ms
-/// with no drops. Retina doubles the encoded size, so it rules 120 out.
-/// An explicit -DroidScreenFPS on the command line is left alone (tests).
-static void clamp_high_fps(StreamSettings& s) {
-    if (s.fps <= 60) return;
-    NSDictionary* args = [[NSUserDefaults standardUserDefaults] volatileDomainForName:NSArgumentDomain];
-    if (args[kSettingFPS] != nil) return;
-    const uint64_t pixels = (uint64_t)s.width * s.height * (s.hidpi ? 4 : 1);
-    if (s.hidpi || pixels > 1920ull * 1200ull) {
-        NSLog(@"[Stream] %u fps needs Retina off and <= 1920x1200 (encoder can't keep up); using 60 fps",
-              s.fps);
-        s.fps = 60;
-    }
-}
-
 - (StreamSettings)settingsForDeviceKey:(NSString*)key name:(NSString*)name {
     StreamSettings s = [self currentSettings];
-    if (!key.length) { clamp_high_fps(s); return s; }
+    if (!key.length) return s;
 
     NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary* all = [[defaults dictionaryForKey:kSettingDeviceSettings] mutableCopy]
@@ -1649,7 +1684,6 @@ static void clamp_high_fps(StreamSettings& s) {
     if (pick(@"hidpi", kSettingScale)) s.hidpi = [dev[@"hidpi"] boolValue];
     if (s.fps != 30 && s.fps != 60 && s.fps != 120) s.fps = 60;
     if (s.bitrate_kbps < 1000) s.bitrate_kbps = 15000;
-    clamp_high_fps(s);
     return s;
 }
 
@@ -1897,12 +1931,14 @@ static void clamp_high_fps(StreamSettings& s) {
             : adb_device_resolution();
         uint32_t device_w = (uint32_t)deviceRes.width;
         uint32_t device_h = (uint32_t)deviceRes.height;
-        if (device_w == 0 || device_h == 0) {
-            // Fallback: assume largest preset.
-            device_w = kResolutions[0].width;
-            device_h = kResolutions[0].height;
-            NSLog(@"[Stream] Could not detect device res, using fallback %ux%u",
-                  device_w, device_h);
+        double panelDpi = target.wifi ? target.tablet.dpi100 / 100.0 : adb_panel_dpi();
+        if (!device_w || !device_h || device_w > 16384 || device_h > 16384 ||
+            !(panelDpi >= 50 && panelDpi <= 1500)) {
+            [self updateStatusText:@"Status: Invalid tablet display metrics"];
+            [self updateConnectMenuTitle:@"Connect"];
+            [self closeTransportForPort:settings.port];
+            _isBusy = NO;
+            return;
         }
         NSLog(@"[Stream] Target device: %ux%u", device_w, device_h);
 
@@ -1913,7 +1949,8 @@ static void clamp_high_fps(StreamSettings& s) {
         _virtualDisplay = std::make_unique<droidscreen::VirtualDisplay>();
 
         if (!_virtualDisplay->create(settings.width, settings.height,
-                                     settings.fps, settings.hidpi)) {
+                                     settings.fps, settings.hidpi,
+                                     device_w * 25.4 / panelDpi, device_h * 25.4 / panelDpi)) {
             NSLog(@"[Stream] Virtual display creation failed");
             [self updateStatusText:@"Status: Virtual display failed"];
             [self updateConnectMenuTitle:@"Connect"];
@@ -1989,22 +2026,24 @@ static void clamp_high_fps(StreamSettings& s) {
         bool accessibilityGranted =
             AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)axOpts);
         if (!accessibilityGranted) {
-            NSLog(@"[Stream] Accessibility permission not granted; input injection disabled");
+            NSLog(@"[Stream] Accessibility permission not granted; pen and mouse disabled");
         }
 
         // Initialize injectors with the virtual display ID.
         // The injectors query CGDisplayBounds at event time so coordinates
         // are always correct regardless of HiDPI, scaling, or resolution
         // changes made by the user in System Settings.
+        CGDirectDisplayID did = _virtualDisplay->display_id();
+        _touch->set_display_id(did);
+        bool nativeTouch = _touch->init(fb_w, fb_h);
+        if (!nativeTouch) NSLog(@"[Stream] Native touchscreen unavailable");
         if (accessibilityGranted) {
-            CGDirectDisplayID did = _virtualDisplay->display_id();
             _mouse->set_display_id(did);
-            _touch->set_display_id(did);
             if (!_mouse->init(0, 0)) {
                 NSLog(@"[Stream] Mouse injector init failed");
             }
-            if (!_touch->init(0, 0)) {
-                NSLog(@"[Stream] Touch injector init failed");
+            if (!_touch->init_pen()) {
+                NSLog(@"[Stream] Pen injector init failed");
             }
         }
 
@@ -2118,7 +2157,7 @@ static void clamp_high_fps(StreamSettings& s) {
 
         if (!_pipeline->start(_streamWidth, _streamHeight,
                               settings.fps, settings.bitrate_kbps,
-                              settings.min_idle_fps, accessibilityGranted,
+                              settings.min_idle_fps, nativeTouch,
                               DS_CODEC_HEVC,
                               DS_CODEC_CAP_H264 | DS_CODEC_CAP_HEVC)) {
             NSLog(@"[Stream] Pipeline start failed");
@@ -2142,6 +2181,7 @@ static void clamp_high_fps(StreamSettings& s) {
 
         // Success.
         _isStreaming = YES;
+        _streamStartedAt = CFAbsoluteTimeGetCurrent();
         {
             NSString* codec = codec_name(_pipeline->accepted_codec());
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -2152,6 +2192,7 @@ static void clamp_high_fps(StreamSettings& s) {
         NSString* statusStr = [NSString stringWithFormat:@"Status: Streaming %ux%u@%ufps (%@)",
                                _streamWidth, _streamHeight, _streamFPS,
                                _streamingOverWifi ? @"Wi-Fi" : @"USB"];
+        if (!nativeTouch) statusStr = [statusStr stringByAppendingString:@" · Native touch unavailable"];
         [self updateStatusText:statusStr];
         [self updateConnectMenuTitle:@"Disconnect"];
 
@@ -2161,6 +2202,7 @@ static void clamp_high_fps(StreamSettings& s) {
         // Start stats logging and health monitoring.
         dispatch_async(dispatch_get_main_queue(), ^{
             [self startStatsTimer];
+            self->_wifiLatency.streaming = self->_streamingOverWifi;
         });
 
         // Feed volume/media state to the tablet Deck while streaming.
@@ -2181,6 +2223,7 @@ static void clamp_high_fps(StreamSettings& s) {
         NSLog(@"[Stream] Disconnecting...");
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            self->_wifiLatency.streaming = NO;
             [self stopStatsTimer];
         });
 
@@ -2712,6 +2755,7 @@ static const AudioObjectPropertyAddress kOutputMuteAddress = {
 - (void)startStatsTimer {
     [self stopStatsTimer];
     _lastStatsCaptured = 0;
+    _lastStatsEncN = _lastStatsEncSum = _lastStatsWaitSum = 0;
     _lastStatsEncoded = 0;
     _lastStatsDropped = 0;
     _lastStatsBytes = 0;
@@ -2722,6 +2766,77 @@ static const AudioObjectPropertyAddress kOutputMuteAddress = {
                                                  selector:@selector(statsTimerFired:)
                                                  userInfo:nil
                                                   repeats:YES];
+}
+
+/// Writes ~/Library/Logs/DroidScreen/incidents/<time>.txt for a stream that
+/// dropped on its own: the failure reason, the session, the last stats, and
+/// the macOS network events around the drop (NECP policy resets, VPN changes,
+/// Wi-Fi link events), which the unified log only keeps for a short while.
+/// Main thread.
+- (void)recordDisconnectIncident:(NSString*)reason {
+    NSString* dir = [@"~/Library/Logs/DroidScreen/incidents" stringByExpandingTildeInPath];
+    NSFileManager* fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSDateFormatter* fileFmt = [[NSDateFormatter alloc] init];
+    fileFmt.dateFormat = @"yyyyMMdd-HHmmss";
+    NSDateFormatter* textFmt = [[NSDateFormatter alloc] init];
+    textFmt.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS ZZZZZ";
+    NSDate* now = [NSDate date];
+    NSString* path = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@.txt", [fileFmt stringFromDate:now]]];
+
+    double session = _streamStartedAt > 0 ? CFAbsoluteTimeGetCurrent() - _streamStartedAt : 0;
+    NSMutableString* text = [NSMutableString string];
+    [text appendString:@"DroidScreen disconnect incident\n"];
+    [text appendFormat:@"time:        %@\n", [textFmt stringFromDate:now]];
+    [text appendFormat:@"reason:      %@\n", reason];
+    [text appendFormat:@"transport:   %@\n", _streamingOverWifi ? @"Wi-Fi" : @"USB"];
+    [text appendFormat:@"tablet:      %@ (%@)\n", _activeTabletName ?: @"?", _activeAddress ?: @"?"];
+    [text appendFormat:@"session:     %dm %02ds\n", (int)(session / 60), (int)session % 60];
+    [text appendFormat:@"last stats:  %@\n", _lastStatsLine ?: @"-"];
+    [text appendString:@"\nThe tablet keeps its side in "
+                        "/sdcard/Android/data/com.droidscreen.app/files/logs/session.log\n"];
+    [text appendString:@"\n--- macOS network events, last 2 minutes ---\n"];
+    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSLog(@"[incident] %@ -> %@", reason, path);
+
+    // Prune: keep the 50 most recent reports.
+    NSArray<NSString*>* files = [[fm contentsOfDirectoryAtPath:dir error:nil]
+        sortedArrayUsingSelector:@selector(compare:)];
+    for (NSUInteger i = 0; i + 50 < files.count; i++) {
+        [fm removeItemAtPath:[dir stringByAppendingPathComponent:files[i]] error:nil];
+    }
+
+    // `log show` takes a few seconds; run it off the main thread and append.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString* predicate =
+            @"(process == \"kernel\" AND (eventMessage CONTAINS \"necp\" OR "
+             "eventMessage CONTAINS \"defunct\" OR eventMessage CONTAINS \"droidscreen\")) OR "
+            "(process == \"nesessionmanager\" AND (eventMessage CONTAINS \"status changed\" OR "
+             "eventMessage CONTAINS \"installed apps\" OR eventMessage CONTAINS \"command\")) OR "
+            "(process == \"configd\" AND eventMessage CONTAINS \"IPMonitor\") OR "
+            "(process == \"airportd\" AND (eventMessage CONTAINS[c] \"link\" OR "
+             "eventMessage CONTAINS[c] \"roam\" OR eventMessage CONTAINS[c] \"disassoc\")) OR "
+            "(process == \"droidscreen_desktop\" AND eventMessage CONTAINS \"[tcp]\")";
+        NSTask* task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/log"];
+        task.arguments = @[ @"show", @"--last", @"2m", @"--style", @"compact",
+                            @"--predicate", predicate ];
+        NSFileHandle* out = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!out) return;
+        [out seekToEndOfFile];
+        task.standardOutput = out;
+        task.standardError = out;
+        NSError* err = nil;
+        if ([task launchAndReturnError:&err]) {
+            [task waitUntilExit];
+        } else {
+            [out writeData:[[NSString stringWithFormat:@"(log show failed: %@)\n", err]
+                               dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        [out closeFile];
+    });
 }
 
 - (void)stopStatsTimer {
@@ -2739,7 +2854,10 @@ static const AudioObjectPropertyAddress kOutputMuteAddress = {
     @try {
         // Check if pipeline is still running (connection may have dropped).
         if (!pl->is_running()) {
-            NSLog(@"[Stream] Pipeline stopped unexpectedly, disconnecting...");
+            NSString* reason = [NSString stringWithUTF8String:pl->failure_reason().c_str()];
+            if (reason.length == 0) reason = @"unknown";
+            NSLog(@"[Stream] Pipeline stopped unexpectedly (%@), disconnecting...", reason);
+            [self recordDisconnectIncident:reason];
             dispatch_async(_streamQueue, ^{
                 [self disconnectSync];
             });
@@ -2752,11 +2870,16 @@ static const AudioObjectPropertyAddress kOutputMuteAddress = {
         uint64_t drop = pl->frames_dropped();
         uint64_t byt = pl->bytes_sent();
         int64_t rtt = pl->last_rtt_us();
+        uint64_t waitSum = pl->wait_us_sum();
         uint64_t encSum = pl->encode_us_sum();
         uint64_t encN = pl->encode_samples();
         double encMs = (encN > _lastStatsEncN)
             ? (double)(encSum - _lastStatsEncSum) / (double)(encN - _lastStatsEncN) / 1000.0
             : 0.0;
+        double waitMs = (encN > _lastStatsEncN)
+            ? (double)(waitSum - _lastStatsWaitSum) / (double)(encN - _lastStatsEncN) / 1000.0
+            : 0.0;
+        _lastStatsWaitSum = waitSum;
         _lastStatsEncSum = encSum;
         _lastStatsEncN = encN;
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -2778,8 +2901,8 @@ static const AudioObjectPropertyAddress kOutputMuteAddress = {
             @"capMbps":   @(_activeBitrateKbps / 1000.0),
         }];
 
-        if ((_statsTick++ % 2) == 0)
-        NSLog(@"[Stats] captured=%llu encoded=%llu dropped=%llu bytes=%llu rtt=%lld us cap_fps=%.1f enc_fps=%.1f mbps=%.1f cap_q=%zu send_q=%zu enc_ms=%.2f",
+        _lastStatsLine = [NSString stringWithFormat:
+            @"captured=%llu encoded=%llu dropped=%llu bytes=%llu rtt=%lld us cap_fps=%.1f enc_fps=%.1f mbps=%.1f cap_q=%zu send_q=%zu enc_ms=%.2f wait_ms=%.2f",
               (unsigned long long)cap,
               (unsigned long long)enc,
               (unsigned long long)drop,
@@ -2790,7 +2913,9 @@ static const AudioObjectPropertyAddress kOutputMuteAddress = {
               mbps,
               pl->capture_queue_depth(),
               pl->send_queue_depth(),
-              encMs);
+              encMs, waitMs];
+        if ((_statsTick++ % 2) == 0)
+            NSLog(@"[Stats] %@", _lastStatsLine);
 
         _lastStatsCaptured = cap;
         _lastStatsEncoded = enc;

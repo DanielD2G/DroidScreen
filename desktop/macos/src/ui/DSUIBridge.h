@@ -27,6 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)uiForgetTablet:(NSString*)tabletId;
 /// Measure link throughput and pick a bitrate cap. Result arrives via speedTestFinished:.
 - (void)uiRunSpeedTest;
+- (void)uiSetLowLatencyWifi:(BOOL)enabled;
+- (void)uiApproveWifiHelper;
 - (void)uiQuit;
 @end
 

@@ -2,8 +2,7 @@
  * DroidScreen - the one Android clock.
  *
  * Everything on the Android side (receive/feed/render timestamps, PONG,
- * input event timestamps) uses CLOCK_MONOTONIC. MediaCodec's onFrameRendered
- * systemNano is CLOCK_MONOTONIC too, so they compare directly.
+ * input event timestamps) uses CLOCK_MONOTONIC. GL submission uses System.nanoTime().
  */
 
 #ifndef DROIDSCREEN_DS_CLOCK_H

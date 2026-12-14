@@ -1,0 +1,11 @@
+## Option 3 — "Link Line"
+- Idea: the connection is the hero and the logo. Two rounded rectangles (laptop + landscape tablet) joined by a stroke. Ink background, one signal-yellow cable color.
+- Tokens: ink `#0F1115`, surface `#171A20`, raised `#1F232B`, line `#2A2F39`, text `#F3F1EA` (warm white) / `#A8ABB3` / `#6C707A`, **cable `#F2D13A`** (signal yellow — the brand color, used for the link, primary buttons with ink text, active states), live `#5BD68A`, warn `#F2994A`, error `#EB5757`. Mac boards dark as well (ink), settings window ink.
+- Fonts: UI = **Instrument Sans** 400/500/600 (Google Fonts); figures = **IBM Plex Mono** 400/500 tabular.
+- Scale: 11/13/15/18/24/40/72. Radii: 14 cards, 10 controls, pills 999. Borders 1px `#2A2F39` instead of shadows; no blur anywhere.
+- Logo/glyph: the link mark (SVG drawn inline): laptop outline + tablet outline + yellow connecting stroke; Wi-Fi = stroke with 3 small gaps and a tiny Wi-Fi glyph at midpoint; USB = solid stroke with a USB glyph. Always paired with the text label.
+- Popover: a 44px link strip at the top (Mac glyph — yellow line — "POCO Pad" glyph, label "Wi-Fi · 30 ms" on the line), then stats, list, actions.
+- Tablet pairing: hero link diagram across the screen, Mac on the left, tablet on the right, the yellow line with three pulse dots travelling along it (CSS animation, waiting screen only), IP in mono under the tablet; the approval card anchors at the middle of the line.
+- Tablet overlay: a thin 4px yellow edge line on the side facing the Mac; the Deck rail slides from that edge with the line acting as its handle.
+- Icons: **Phosphor** regular (MIT), 1.5 stroke look.
+- Signature: the link mark everywhere (menu-bar icon, popover strip, pairing hero, overlay edge).
